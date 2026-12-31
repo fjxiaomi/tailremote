@@ -14,6 +14,7 @@ public:
     Share(std::string id, std::shared_ptr<WindowTarget> target) : id_(std::move(id)), target_(std::move(target)) {}
     const std::string& id() const { return id_; }
     HWND window() const { return target_->handle(); }
+    HWND gameLayer() const { return target_->gameLayer(); }
     bool valid() const { return target_->valid(); }
     // 仅在 HTTP 监听与全部请求线程退出后调用，停止媒体但保留本机选择及授权码校验值。
     void stop();

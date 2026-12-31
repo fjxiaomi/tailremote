@@ -61,6 +61,8 @@ add_library(media STATIC
   host/focus/TextFocusProbe.cpp
   host/media/WgcTrayBridge.cpp
   host/media/WindowTarget.cpp
+  host/media/HostedGame.cpp
+  host/media/HostedCapture.cpp
   host/media/Desktop.cpp
   host/media/DesktopCapture.cpp
   host/media/DesktopColor.cpp
@@ -245,6 +247,7 @@ if(TAILREMOTE_BUILD_TESTS)
   target_link_libraries(test_app_input PRIVATE app_controls host)
   add_dependencies(test_app_input app-share-fixture)
   add_test(NAME test_app_input COMMAND test_app_input $<TARGET_FILE:app-share-fixture>)
+  add_test(NAME test_app_workbench COMMAND test_app_input $<TARGET_FILE:app-share-fixture> --workbench)
 
   add_executable(test_media_clock ../tests/media/media_clock_contract.c)
   target_include_directories(test_media_clock PRIVATE ../shared)

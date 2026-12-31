@@ -30,10 +30,15 @@ WindowTarget::BindError accessError(DWORD pid, DWORD reason) {
 }
 
 std::shared_ptr<WindowTarget> WindowTarget::bind(HWND window, BindError* error) {
+    return pin(window, nullptr, error);
+}
+
+std::shared_ptr<WindowTarget> WindowTarget::pin(HWND window, HWND parent, BindError* error) {
     if (error) *error = BindError::Unavailable;
     DWORD pid = 0;
     if (!window || !GetWindowThreadProcessId(window, &pid) || pid == GetCurrentProcessId() ||
-        window == GetDesktopWindow() || window == GetShellWindow() || GetAncestor(window, GA_ROOT) != window ||
+        window == GetDesktopWindow() || window == GetShellWindow() || GetAncestor(window, GA_ROOT) != (parent ? parent : window) ||
+        (parent && GetParent(window) != parent) ||
         !IsWindowVisible(window) || IsIconic(window)) return {};
     HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (!process) {
@@ -41,6 +46,7 @@ std::shared_ptr<WindowTarget> WindowTarget::bind(HWND window, BindError* error) 
         return {};
     }
     auto target = std::shared_ptr<WindowTarget>(new WindowTarget(window, pid, process));
+    target->parent_ = parent;
     GUID id{};
     wchar_t name[40]{};
     if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, 40)) return {};
@@ -51,7 +57,8 @@ std::shared_ptr<WindowTarget> WindowTarget::bind(HWND window, BindError* error) 
         if (error) *error = accessError(pid, GetLastError());
         return {};
     }
-    if (!target->frame(bounds)) {
+    // 子窗口不支持 DWM 扩展边框查询，子窗口区域在组合授权中与承载窗口客户区核对。
+    if (parent ? !target->valid() : !target->frame(bounds)) {
         if (error && target->valid() && !IsIconic(window) && IsWindowVisible(window)) *error = BindError::NoFrame;
         return {};
     }
@@ -68,10 +75,14 @@ WindowTarget::~WindowTarget() {
 bool WindowTarget::valid() const {
     DWORD pid = 0;
     return WaitForSingleObject(process_, 0) == WAIT_TIMEOUT && GetWindowThreadProcessId(window_, &pid) &&
-        pid == pid_ && GetAncestor(window_, GA_ROOT) == window_ && GetPropW(window_, marker_.c_str()) == HANDLE(1);
+        pid == pid_ && GetAncestor(window_, GA_ROOT) == (parent_ ? parent_ : window_) &&
+        (!parent_ || GetParent(window_) == parent_) && GetPropW(window_, marker_.c_str()) == HANDLE(1) &&
+        (!layer_ || (layer_->valid() && game_ && game_->valid()));
 }
 
 bool WindowTarget::contains(HWND child) const {
+    // 跨进程仅放行本机确认的那个游戏输入窗口，不包括其兄弟窗口、弹窗或其他进程。
+    if (game_ && child == game_->handle()) return valid();
     DWORD pid = 0;
     return child && valid() && GetWindowThreadProcessId(child, &pid) && pid == pid_ &&
         (child == window_ || IsChild(window_, child));
@@ -93,6 +104,7 @@ bool WindowTarget::embeddedSurface(HWND host, HWND surface) const {
 }
 
 bool WindowTarget::hasEmbeddedSurface() const {
+    if (game_) return true;
     struct Search { const WindowTarget* target; bool found; } search{this, false};
     if (valid()) EnumChildWindows(window_, [](HWND child, LPARAM data) -> BOOL {
         auto& s = *reinterpret_cast<Search*>(data);

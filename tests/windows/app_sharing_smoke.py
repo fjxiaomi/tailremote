@@ -61,8 +61,8 @@ def desktop_state():
     return foreground, point.x, point.y
 
 
-def check_embedded(cdp, js, session, event, mobile):
-    """对模拟器结构验证真实画面持续变化、坐标还原及输入路由，不能把解码帧数当动画。"""
+def check_embedded(cdp, js, session, event, mobile, hosted=None):
+    """对独立渲染层验证真实画面持续变化、坐标还原及输入路由，不能把解码帧数当动画。"""
     wait_for(lambda: js('document.querySelector("#mode").value === "game"'))
     if mobile:
         wait_for(lambda: js('!document.querySelector("#presentation").hidden'))
@@ -100,20 +100,39 @@ def check_embedded(cdp, js, session, event, mobile):
         for kind, buttons in [('mousePressed',1), ('mouseReleased',0)]:
             cdp.call('Input.dispatchMouseEvent', {'type':kind,'x':x,'y':y,'button':'left','buttons':buttons,'clickCount':1},session)
     _,cx,cy = event('render-click ').split()
-    assert abs(int(cx)-659) <= 3 and abs(int(cy)-344) <= 3, (cx,cy)
+    expected_x, expected_y = (180, 110) if hosted else (659, 344)
+    assert abs(int(cx)-expected_x) <= 3 and abs(int(cy)-expected_y) <= 3, (cx,cy)
     for action, expected in [('keydown','render-down'), ('keyup','render-up')]:
         js(f"document.querySelector('video').dispatchEvent(new KeyboardEvent('{action}',{{code:'KeyD',key:'d'}}))")
         event(expected)
+    if hosted:
+        # 移动独立层后旧区域应恢复为工作台的蓝色背景；关闭游戏后不再接受新连接。
+        layer, canvas = hosted
+        assert ctypes.windll.user32.SetWindowPos(layer, 0, 45, 60, 360, 220, 0x14)
+        def sample():
+            return js("""(() => {
+                const p = document.querySelector('#presentation');
+                const ctx = document.createElement('canvas').getContext('2d');
+                ctx.drawImage(p.hidden ? document.querySelector('video') : p,0,0,64,36);
+                return [10,45].map(x=>{const [r,g,b]=ctx.getImageData(x,12,1,1).data;return r-b;});
+            })()""")
+        wait_for(lambda: (v:=sample())[0] > 80 and v[1] < -80)
+        assert ctypes.windll.user32.PostMessageW(canvas, 0x10, 0, 0)
+        wait_for(lambda: not ctypes.windll.user32.IsWindow(canvas))
+        print('PASS: 游戏层独立刷新、移动后恢复旧区域、关闭游戏', flush=True)
     print('PASS: 嵌入渲染层下的点击和按键', '手机触摸' if mobile else '电脑鼠标', flush=True)
 
 
 def test_apps(build):
     with contextlib.ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
-        fixture = subprocess.Popen([build / 'app-share-fixture.exe'], stdout=subprocess.PIPE)
+        workbench = '--workbench' in sys.argv
+        args = ['--workbench'] if workbench else []
+        fixture = subprocess.Popen([build / 'app-share-fixture.exe', *args], stdout=subprocess.PIPE)
         stack.callback(stop, fixture)
         event = lines(fixture)
         _, editor, game = event('ready ').split()
+        hosted = tuple(map(int, event('hosted ').split()[1:])) if workbench else None
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
@@ -136,7 +155,7 @@ def test_apps(build):
             sdl_hwnd = int(sdl_event('ready ').split()[1])
             extra = ['--share', f'sdl={sdl_hwnd}']
         host = subprocess.Popen([build / 'TailRemote.Apps.exe', '--port', str(port),
-                                 '--share', 'editor='+editor, '--share', 'game='+game, *extra],
+                                 '--share', 'editor='+editor, '--share-game' if workbench else '--share', 'game='+game, *extra],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         stack.callback(stop, host)
         aliases = ['editor', 'game'] + (['sdl'] if extra else [])
@@ -218,9 +237,14 @@ def test_apps(build):
             elif mobile:
                 assert 0 < actual[0] <= 960 and 0 < actual[1] <= 540, actual
             return js, session
-        if embedded:
+        if embedded or workbench:
             js, sid = launch(urls[1], codes[1], None)
-            check_embedded(cdp, js, sid, event, mobile)
+            check_embedded(cdp, js, sid, event, mobile, hosted)
+            if hosted:
+                # 允许清理线程结束正在关闭的旧会话，但绝不能再协商到新窗口。
+                wait_for(lambda: request('/app/game/offer', (409, 410, 429), code=codes[1]) == 410, 5)
+                request('/app/editor/offer', 400)
+                print('PASS: 关闭游戏使组合授权失效，不影响另一个共享', flush=True)
             js('document.querySelector("#quit").click()')
             with contextlib.suppress(Exception):
                 cdp.call('Browser.close', timeout=2)

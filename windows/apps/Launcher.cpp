@@ -196,6 +196,16 @@ class Launcher {
         const std::wstring name(alias);
         if (name.empty() || name.size() > 48 || name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != name.npos)
             return notice(L"别名请使用 1 至 48 位英文字母、数字、下划线或短横线。", true);
+        // 仅在本机逐次确认后，将额外的画面和输入窗口纳入这个别名的授权范围。
+        auto sharingTarget = selectedTarget_;
+        if (auto combined = selectedTarget_->withHostedGame()) {
+            const auto question = L"检测到工作台内的独立游戏窗口（进程 " + std::to_wstring(combined->gamePid()) +
+                L"）。是否允许使用同一授权码查看并控制游戏？\n\n是：同时共享工作台和当前游戏。\n否：只共享工作台。\n取消：不添加。";
+            const int answer = MessageBoxW(dialog_, question.c_str(), L"同时共享托管游戏？",
+                                           MB_ICONQUESTION | MB_YESNOCANCEL | MB_DEFBUTTON2);
+            if (answer == IDYES) sharingTarget = std::move(combined);
+            else if (answer != IDNO) return;
+        }
         // 明文只用于派生当前窗口的校验值，列表、链接和日志均不保存授权码。
         wchar_t password[130]{};
         char bytes[128]{};
@@ -206,12 +216,12 @@ class Launcher {
         const bool validCode = size >= 8 && isValidDirectCode(code);
         std::string id;
         for (wchar_t ch : name) id.push_back(static_cast<char>(ch));
-        const bool added = validCode && server_.add(id, selectedTarget_, code);
+        const bool added = validCode && server_.add(id, sharingTarget, code);
         SecureZeroMemory(bytes, sizeof(bytes));
         if (!validCode) return notice(L"请输入 8 至 128 个 UTF-8 字节的非空白授权码。", true);
         if (!added) return notice(L"添加失败。请检查别名或窗口是否重复，一次最多添加 16 项。", true);
         SetDlgItemTextW(dialog_, IDC_CODE, L"");
-        const auto label = name + L"    ·    " + title;
+        const auto label = name + (sharingTarget->gameLayer() ? L"    ·    [含托管游戏] " : L"    ·    ") + title;
         auto row = SendMessageW(control(IDC_SHARES), LB_ADDSTRING, 0, LPARAM(label.c_str()));
         if (row < 0) {
             server_.remove(server_.size() - 1);

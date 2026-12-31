@@ -36,7 +36,8 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(embedded.shouldReopen(1600, false, false, false));
     CHECK(!embedded.shouldReopen(3100, true, false, false));
     CHECK(argc == 2 || argc == 3);
-    const bool sdl = argc == 3;
+    const bool hosted = argc == 3 && !wcscmp(argv[2], L"--workbench");
+    const bool sdl = argc == 3 && !hosted;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SECURITY_ATTRIBUTES attrs{sizeof(attrs), nullptr, TRUE};
     HANDLE readPipe, writePipe;
@@ -47,6 +48,7 @@ int wmain(int argc, wchar_t** argv) {
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = si.hStdError = writePipe;
     std::wstring command = L"\"" + std::wstring(argv[1]) + L"\"";
+    if (hosted) command += L" --workbench";
     if (sdl) command += L" -B \"" + std::wstring(argv[2]) + L"\"";
     CHECK(CreateProcessW(argv[1], command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &process));
     CloseHandle(writePipe);
@@ -120,6 +122,46 @@ int wmain(int argc, wchar_t** argv) {
         Control::packet(session, {2,0,0,0,128,0,128,sequence,0,0,0});
         Control::packet(session, {3,0,0,0,128,0,128,uint8_t(sequence+1),0,0,0});
     };
+    if (hosted) {
+        UINT_PTR layer{}, canvas{};
+        CHECK(std::sscanf(line().c_str(), "hosted %llu %llu", &layer, &canvas) == 2);
+        Display full = b;
+        full.target = b.target->withHostedGame();
+        CHECK(full.target && full.target->gameLayer() == HWND(layer) && full.target->gameInput() == HWND(canvas));
+        CHECK(!b.target->gameLayer() && !b.target->contains(HWND(canvas)));
+        CHECK(full.target->contains(HWND(canvas)) && !full.target->contains(HWND(layer)));
+        // 普通授权仍只命中工作台。组合授权在合成前不能把点击发给游戏或下方的工作台。
+        Control::firstFrame(gameSession);
+        click(gameSession, 1);
+        CHECK(line() == "click 320 180");
+        Session combined(rtc, full, 60, 4000000);
+        Control::firstFrame(combined);
+        click(combined, 1);
+        RECT root{}, rect{};
+        CHECK(full.target->gameFrame(root, rect));
+        OffsetRect(&rect, -root.left, -root.top);
+        full.target->publishGameArea(rect);
+        click(combined, 3);
+        CHECK(line() == "render-click 180 110");
+        Control::packet(combined, {5,0,0,4,'K','e','y','D'});
+        CHECK(line() == "render-down");
+        // 移出工作台后，旧画面失效；只允许释放已经按下的键，不能继续按下或穿透点击。
+        CHECK(SetWindowPos(HWND(layer), nullptr, 460, 220, 360, 220, SWP_NOACTIVATE | SWP_NOZORDER));
+        CHECK(!full.target->inputGameArea(rect) && !b.target->withHostedGame());
+        click(combined, 5);
+        Control::packet(combined, {6,0,0,4,'K','e','y','D'});
+        CHECK(line() == "render-up");
+        Control::packet(combined, {5,0,0,4,'K','e','y','D'});
+        full.target->publishGameArea(RECT{});
+        click(combined, 7);
+        CHECK(line() == "click 320 180");
+        CHECK(PostMessageW(HWND(canvas), WM_CLOSE, 0, 0));
+        for (int i = 0; i < 100 && full.target->valid(); ++i) Sleep(10);
+        CHECK(!full.target->valid() && b.target->valid() && a.target->valid());
+        CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0) && PostMessageW(b.window, WM_CLOSE, 0, 0));
+        CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
+        return 0;
+    }
     click(gameSession, 1);
     Control::firstFrame(editorSession);
     Control::firstFrame(gameSession);

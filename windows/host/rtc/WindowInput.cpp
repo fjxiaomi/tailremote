@@ -13,6 +13,11 @@ void WindowInput::receive(void* context, UINT count, const INPUT* events) {
 // 被模态对话框禁用或隐藏的控件不能接受新操作。已按下的键和按钮仍需向原目标释放。
 bool WindowInput::interactive(HWND dest) const {
     if (!target_->contains(dest) || IsIconic(target_->handle()) || !IsWindowVisible(dest)) return false;
+    if (dest == target_->gameInput()) {
+        RECT area{};
+        return target_->inputGameArea(area) && !IsRectEmpty(&area) && IsWindowEnabled(dest) &&
+               IsWindowEnabled(target_->gameLayer()) && IsWindowEnabled(target_->handle());
+    }
     for (int depth = 0; dest && depth < 32; ++depth) {
         if (!IsWindowEnabled(dest)) return false;
         if (dest == target_->handle()) return true;
@@ -27,6 +32,13 @@ bool WindowInput::post(HWND dest, UINT message, WPARAM w, LPARAM l) const {
 
 // 只在指定窗口子树内命中测试。桌面上的遮挡窗口、标题栏及其他进程的控件不是可操作区域。
 HWND WindowInput::hit(POINT screen) const {
+    // 托管游戏实际是另一个顶层窗口。只把合成区域内的操作送往本机批准的 SDL 窗口，
+    // 其他位置仍由工作台原有的命中测试处理；未出首帧时不点击下方工作台。
+    if (target_->gameInput()) {
+        RECT area{};
+        if (!target_->inputGameArea(area)) return nullptr;
+        if (PtInRect(&area, screen)) return target_->gameInput();
+    }
     HWND parent = target_->handle();
     for (int depth = 0; depth < 32; ++depth) {
         POINT client = screen;

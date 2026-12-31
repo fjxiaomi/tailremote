@@ -173,7 +173,11 @@ bool AppServer::add(const std::string& id, std::shared_ptr<WindowTarget> target,
     if (shares_.size() >= 16 || id.empty() || id.size() > 48 || find(id) ||
         id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != std::string::npos ||
         !target || !target->valid()) return false;
-    for (const auto& existing : shares_) if (existing->window() == target->handle()) return false;
+    // 组合授权中的承载窗口也不可再绑定到另一个别名，避免不同授权码同时控制同一游戏。
+    for (const auto& existing : shares_) {
+        if (existing->window() == target->handle() || existing->gameLayer() == target->handle()) return false;
+        if (target->gameLayer() && (existing->window() == target->gameLayer() || existing->gameLayer() == target->gameLayer())) return false;
+    }
     auto share = std::make_unique<Share>(id, target);
     if (!share->setCode(code)) return false;
     shares_.push_back(std::move(share));

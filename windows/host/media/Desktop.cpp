@@ -2,6 +2,7 @@
 #include "CapturePolicy.h"
 #include "DesktopSync.h"
 #include "GraphicsCapture.h"
+#include "HostedCapture.h"
 #include "WgcTrayBridge.h"
 #include <d3d10.h>
 #include <dxgi1_6.h>
@@ -384,6 +385,10 @@ std::unique_ptr<Desktop> Desktop::create(const Display& display, std::string* er
                                          int targetWidth, int targetHeight, bool hdrOutput) {
     std::unique_ptr<Desktop> d(new Desktop());
     if (!d->init(display, err, targetWidth, targetHeight, hdrOutput)) return nullptr;
+    if (display.target && display.target->gameLayer()) {
+        d->hosted_ = HostedCapture::create(display, d->device_.Get(), err);
+        if (!d->hosted_) return nullptr;
+    }
     return d;
 }
 
@@ -457,6 +462,11 @@ bool Desktop::refreshWindowCapture(const Display& source) {
     auto next = GraphicsCapture::create(monitor_, device_.Get(), source.window, false, false,
                                         nullptr, nullptr, hdr_, true);
     if (!next || !source.target->valid()) return false;
+    if (hosted_) {
+        auto replacement = HostedCapture::create(source, device_.Get(), nullptr);
+        if (!replacement) return false;
+        hosted_ = std::move(replacement);
+    }
     graphics_ = std::move(next);
     return true;
 }

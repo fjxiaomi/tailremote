@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <algorithm>
 
 namespace {
@@ -39,6 +40,42 @@ struct LocalObserver {
         std::printf("observer %s %u\n", !available ? "unavailable" : changed ? "changed" : "stable", count);
     }
 } observer;
+
+// 让工作台夹具直接启动两个不同 PID 的子进程；测试结束时作业句柄随主进程关闭，
+// 即使浏览器断言失败，也不会残留绘图进程。只在指定父窗口下等待本次子进程的窗口。
+HWND startPart(HANDLE job, HWND parent, const wchar_t* role, const wchar_t* cls) {
+    wchar_t path[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return nullptr;
+    std::wstring cmd = L"\"" + std::wstring(path) + L"\" " + role;
+    if (parent) {
+        DWORD pid{};
+        GetWindowThreadProcessId(parent, &pid);
+        cmd += L" " + std::to_wstring(pid) + L" " + std::to_wstring(UINT_PTR(parent));
+    }
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = GetStdHandle(STD_OUTPUT_HANDLE);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(path, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                        nullptr, nullptr, &si, &pi)) return nullptr;
+    if (!AssignProcessToJobObject(job, pi.hProcess) || ResumeThread(pi.hThread) == DWORD(-1))
+        TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread);
+    HWND result{};
+    const auto deadline = GetTickCount64() + 3000;
+    while (!result && GetTickCount64() < deadline && WaitForSingleObject(pi.hProcess, 10) == WAIT_TIMEOUT) {
+        HWND hwnd{};
+        while ((hwnd = FindWindowExW(parent, hwnd, cls, L"TailRemote Test Layer"))) {
+            DWORD pid{};
+            if (GetWindowThreadProcessId(hwnd, &pid) && pid == pi.dwProcessId && IsWindowVisible(hwnd)) {
+                result = hwnd;
+                break;
+            }
+        }
+    }
+    CloseHandle(pi.hProcess);
+    return result;
+}
 
 LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
@@ -141,19 +178,36 @@ int main(int argc, char** argv) {
     cls.lpfnWndProc = dispatch;
     cls.style = CS_DBLCLKS;
     if (!RegisterClassW(&cls)) return 1;
-    if (argc == 4 && std::strcmp(argv[1], "--surface") == 0) {
-        // 只允许附在本次冒烟测试创建的输入容器上，模拟雷电的跨进程禁用渲染层。
+    if (argc == 2 && std::strcmp(argv[1], "--layer") == 0) {
+        // 独立的无所有者顶层工具窗口，不能由工作台自身的 WGC 捕获。
+        HWND layer = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"Static", L"TailRemote Test Layer",
+            WS_POPUP | WS_CLIPCHILDREN, 180, 120, 360, 220, nullptr, nullptr, cls.hInstance, nullptr);
+        if (!layer) return 5;
+        ShowWindow(layer, SW_SHOWNOACTIVATE);
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+        return 0;
+    }
+    const bool canvas = argc == 4 && std::strcmp(argv[1], "--canvas") == 0;
+    if (canvas || (argc == 4 && std::strcmp(argv[1], "--surface") == 0)) {
+        // 只允许附在本次冒烟测试创建的容器上，模拟工作台的可交互子窗口或雷电的禁用层。
         HWND parent = reinterpret_cast<HWND>(std::strtoull(argv[3], nullptr, 10));
         DWORD pid{};
         wchar_t name[64]{};
         if (!GetWindowThreadProcessId(parent, &pid) || pid != std::strtoul(argv[2], nullptr, 10) ||
-            !GetClassNameW(parent, name, 64) || wcscmp(name, cls.lpszClassName) ||
-            !GetWindowTextW(parent, name, 64) || wcscmp(name, L"RenderWindow")) return 3;
-        surface = CreateWindowExW(0, cls.lpszClassName, L"subWin", WS_CHILD | WS_VISIBLE | WS_DISABLED,
-            0, 0, 1280, 720, parent, nullptr, cls.hInstance, nullptr);
+            !GetClassNameW(parent, name, 64) || _wcsicmp(name, canvas ? L"Static" : cls.lpszClassName) ||
+            !GetWindowTextW(parent, name, 64) || wcscmp(name, canvas ? L"TailRemote Test Layer" : L"RenderWindow")) return 3;
+        if (canvas) {
+            cls.lpszClassName = L"SDL_app";
+            if (!RegisterClassW(&cls)) return 6;
+        }
+        surface = CreateWindowExW(0, cls.lpszClassName, canvas ? L"TailRemote Test Layer" : L"subWin",
+            WS_CHILD | WS_VISIBLE | (canvas ? 0 : WS_DISABLED), 0, 0, canvas ? 360 : 1280, canvas ? 220 : 720,
+            parent, nullptr, cls.hInstance, nullptr);
         if (!surface) return 4;
         SetTimer(surface, 2, 170, nullptr);
-        std::puts("surface-ready");
+        if (canvas) renderer = surface;
+        else std::puts("surface-ready");
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
         return 0;
@@ -171,11 +225,23 @@ int main(int argc, char** argv) {
     ShowWindow(editor, SW_SHOWNOACTIVATE);
     ShowWindow(game, SW_SHOWNOACTIVATE);
     SetTimer(game, 1, 16, nullptr);
+    HANDLE job{};
+    HWND layer{}, child{};
+    if (argc == 2 && std::strcmp(argv[1], "--workbench") == 0) {
+        job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return 7;
+        layer = startPart(job, nullptr, L"--layer", L"Static");
+        if (!layer || !(child = startPart(job, layer, L"--canvas", L"SDL_app"))) return 8;
+    }
     std::printf("ready %llu %llu\n", reinterpret_cast<UINT_PTR>(editor), reinterpret_cast<UINT_PTR>(game));
+    if (layer) std::printf("hosted %llu %llu\n", UINT_PTR(layer), UINT_PTR(child));
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (job) CloseHandle(job);
     return 0;
 }

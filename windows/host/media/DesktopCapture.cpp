@@ -3,6 +3,7 @@
 #include "CapturePolicy.h"
 #include "DesktopSync.h"
 #include "GraphicsCapture.h"
+#include "HostedCapture.h"
 #include "WgcTrayBridge.h"
 
 namespace tv {
@@ -54,6 +55,7 @@ bool Desktop::isSecureDesktopActive() {
 const char* Desktop::captureMode() const {
     if (softwareGdiFallback_) return "gdi_software";
     if (wgcBridge_) return "wgc_bridge";
+    if (hosted_) return windowReadback_ ? "wgc_hosted_cpu" : "wgc_hosted";
     if (graphics_) return windowReadback_ ? "wgc_cpu" : "wgc";
     if (duplication_) return "dxgi";
     if (gdiSecureFallback_) return "gdi_secure";
@@ -148,6 +150,18 @@ CaptureResult Desktop::captureFrame(unsigned timeout, bool showCursor, std::stri
     if (!monitorCapture_ && !graphics_) return CaptureResult::Error;
     if (softwareGdiFallback_) {
         return captureSoftwareGdi(timeout, showCursor, err);
+    }
+    if (hosted_) {
+        const auto state = hosted_->read(*graphics_, context_.Get(), timeout, windowSize_, captureTimeNs_, err);
+        if (state != CaptureResult::Frame) return state;
+        if (windowSize_.cx != bounds_.right - bounds_.left || windowSize_.cy != bounds_.bottom - bounds_.top)
+            return CaptureResult::Recreate;
+        auto texture = hosted_->texture();
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        const bool ok = windowReadback_ ? readWindowPixels(texture, desc, err) : convert(texture, err);
+        if (ok) hosted_->publishLayout();
+        return ok ? CaptureResult::Frame : CaptureResult::Error;
     }
     bool secureActive = isSecureDesktopActive();
     if (monitorCapture_) {

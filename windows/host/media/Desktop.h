@@ -13,6 +13,7 @@
 namespace tv {
 struct DesktopSyncState;
 class GraphicsCapture;
+class HostedCapture;
 class WgcBridgeClient;
 using Microsoft::WRL::ComPtr;
 
@@ -164,6 +165,7 @@ private:
     const char* cursorShape_ = "default";
     const char* colorConvertMode_ = "unknown";
     std::unique_ptr<GraphicsCapture> graphics_;
+    std::unique_ptr<HostedCapture> hosted_;
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<IDXGIOutput1> outputDevice_;

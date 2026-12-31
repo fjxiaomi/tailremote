@@ -17,6 +17,7 @@ from app_sharing_smoke import lines, stop, wait_for
 user = c.windll.user32
 user.GetDlgItem.argtypes = [w.HWND, c.c_int]
 user.GetDlgItem.restype = w.HWND
+user.GetWindow.restype = w.HWND
 user.SendMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 user.SendMessageW.restype = w.LPARAM
 user.IsWindowEnabled.argtypes = [w.HWND]
@@ -28,10 +29,13 @@ WINDOWS, REFRESH, ALIAS, CODE, ADD, SHARES, REMOVE, ADDRESS, PORT, TOGGLE, LINK,
 
 def launch_test(build, exe):
     with contextlib.ExitStack() as stack:
-        fixture = subprocess.Popen([build / 'app-share-fixture.exe'], stdout=subprocess.PIPE,
+        fixture = subprocess.Popen([build / 'app-share-fixture.exe', '--workbench'], stdout=subprocess.PIPE,
                                    creationflags=subprocess.CREATE_NO_WINDOW)
         stack.callback(stop, fixture)
-        _, editor, _ = lines(fixture)('ready ').split()
+        event = lines(fixture)
+        _, editor, _ = event('ready ').split()
+        layer = w.HWND(int(event('hosted ').split()[1]))
+        user.ShowWindow(layer, 0)
         # 模拟从资源管理器打开，不能依赖工作目录、外部 Web 文件或终端输入。
         host = subprocess.Popen([exe], stdin=subprocess.DEVNULL, cwd=build.parent,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
@@ -80,6 +84,24 @@ def launch_test(build, exe):
             assert send(WINDOWS, 0x014E, row) == row
             user.SendMessageW(dialog, 0x0111, WINDOWS | (1 << 16), control(WINDOWS))
 
+        def confirm_game(answer):
+            # 模态对话框会阻塞同步发送。异步触发添加后只操作本次面板拥有的确认框。
+            assert user.PostMessageW(dialog, 0x0111, ADD, control(ADD))
+            def question():
+                popup = user.GetWindow(dialog, 6)
+                title = c.create_unicode_buffer(80)
+                pid = w.DWORD()
+                if not popup or popup == dialog or user.GetWindow(popup, 4) != dialog:
+                    return None
+                user.GetWindowThreadProcessId(popup, c.byref(pid))
+                user.GetWindowTextW(popup, title, len(title))
+                if pid.value == host.pid and title.value == '同时共享托管游戏？' and user.IsWindowVisible(popup):
+                    return popup
+            popup = wait_for(question, 5)
+            assert user.GetDlgItem(popup, answer)
+            user.SendMessageW(popup, 0x0111, answer, user.GetDlgItem(popup, answer))
+            wait_for(lambda: user.IsWindowEnabled(dialog))
+
         def bounds(index):
             box = w.RECT()
             assert user.GetWindowRect(control(index), c.byref(box))
@@ -124,12 +146,20 @@ def launch_test(build, exe):
         press(ADD)
         assert '8' in read(NOTICE) and send(SHARES, 0x018B) == 0
         codes = [secrets.token_hex(12), secrets.token_hex(12)]
+        user.ShowWindow(layer, 4)
         for i, title in enumerate(['Editor', 'Game']):
             choose(title)
             write(ALIAS, title.lower())
             write(CODE, codes[i])
-            press(ADD)
+            if i == 0:
+                confirm_game(2)  # 取消不会修改共享列表。
+                assert send(SHARES, 0x018B) == 0
+            confirm_game(7 if i == 0 else 6)  # 编辑器拒绝，游戏窗口确认。
             assert send(SHARES, 0x018B) == i + 1, read(NOTICE)
+            label = c.create_unicode_buffer(600)
+            assert send(SHARES, 0x0189, i, c.addressof(label)) > 0
+            assert ('[含托管游戏]' in label.value) == (i == 1)
+        print('PASS: 托管游戏本机确认、取消、拒绝及组合共享标记')
         check_state(True, False)
         assert bounds(ADD).right < bounds(SHARES).left
         print('PASS: 无参数启动、双栏布局、窗口选择、短码拒绝、添加两个应用')
