@@ -10,12 +10,23 @@
 <body>
   <main>
     <form id="login">
-      <div class="brand"><span class="symbol" aria-hidden="true"></span> TailRemote</div>
+      <div class="brand">
+        <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="5" y="7" width="22" height="15" rx="3"/><path d="M16 22v4m-4 0h8m-8-8 7-7m-5 0h5v5"/></svg>
+        TailRemote Apps
+      </div>
       <h1>连接到 <bdi id="app"></bdi></h1>
-      <p>仅共享指定应用窗口，不共享整个桌面。</p>
+      <p class="hint">输入此应用的授权码，开始远程操作。</p>
       <label for="code">应用授权码</label>
-      <div class="row"><input id="code" type="password" autocomplete="off" maxlength="128" required autofocus><button id="join">连接</button></div>
+      <div class="entry">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="10" width="15" height="11" rx="2.5"/><path d="M7.5 10V7a4.5 4.5 0 0 1 9 0v3M12 14v3"/></svg>
+        <input id="code" type="password" placeholder="请输入授权码" autocomplete="off" maxlength="128" required autofocus>
+      </div>
+      <button id="join">连接应用<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
       <p id="status" role="status"></p>
+      <div class="security">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5.5 4 9 8 11 4-2 8-5.5 8-11V5zM8.5 11l2.5 2.5 4.5-5"/></svg>
+        加密连接，仅共享指定应用窗口
+      </div>
     </form>
     <section id="stage" hidden>
       <video id="screen" muted playsinline autoplay tabindex="0" aria-label="远程应用"></video>

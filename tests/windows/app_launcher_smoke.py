@@ -21,6 +21,7 @@ user.SendMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 user.SendMessageW.restype = w.LPARAM
 user.IsWindowEnabled.argtypes = [w.HWND]
 user.IsWindowVisible.argtypes = [w.HWND]
+user.GetWindowRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
 user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
 WINDOWS, REFRESH, ALIAS, CODE, ADD, SHARES, REMOVE, ADDRESS, PORT, TOGGLE, LINK, COPY, NOTICE, PIN = range(1001, 1015)
 
@@ -79,10 +80,32 @@ def launch_test(build, exe):
             assert send(WINDOWS, 0x014E, row) == row
             user.SendMessageW(dialog, 0x0111, WINDOWS | (1 << 16), control(WINDOWS))
 
+        def bounds(index):
+            box = w.RECT()
+            assert user.GetWindowRect(control(index), c.byref(box))
+            return box
+
+        def check_state(has_rows, live):
+            # 仅展示当前阶段可用的列表及链接，不能把旧会话的输出留在配置页面上。
+            for item, shown in [(SHARES,has_rows), (REMOVE,has_rows and not live),
+                                (LINK,live), (COPY,live), (PIN,live)]:
+                assert bool(user.IsWindowVisible(control(item))) == shown, (item, read(NOTICE))
+            if live:
+                assert bounds(SHARES).bottom <= bounds(LINK).top
+                assert bounds(LINK).right < bounds(COPY).left
+                assert bounds(COPY).bottom < bounds(PIN).top
+
         time.sleep(.3)
         assert host.poll() is None and read(PORT) == '7450'
         assert '127.0.0.1' in read(ADDRESS) and not user.IsWindowEnabled(control(TOGGLE))
         assert not read(LINK) and not read(PIN)
+        check_state(False, False)
+        # 不依赖固定像素值，验证双栏相对位置及系统重设字体后的下拉框高度。
+        assert bounds(ALIAS).right < bounds(CODE).left
+        assert bounds(WINDOWS).bottom < bounds(ALIAS).top < bounds(ADD).top
+        assert bounds(ADDRESS).right < bounds(PORT).left
+        assert bounds(ADDRESS).top <= bounds(PORT).top < bounds(PORT).bottom <= bounds(ADDRESS).bottom
+        assert bounds(TOGGLE).bottom < bounds(WINDOWS).top
         press(REFRESH)
         choose('Editor')
         write(CODE, 'bad')
@@ -95,7 +118,9 @@ def launch_test(build, exe):
             write(CODE, codes[i])
             press(ADD)
             assert send(SHARES, 0x018B) == i + 1, read(NOTICE)
-        print('PASS: 无参数启动、窗口选择、短码拒绝、添加两个应用')
+        check_state(True, False)
+        assert bounds(ADD).right < bounds(SHARES).left
+        print('PASS: 无参数启动、双栏布局、窗口选择、短码拒绝、添加两个应用')
         with socket.socket() as occupied:
             occupied.bind(('127.0.0.1', 0))
             occupied.listen()
@@ -107,6 +132,7 @@ def launch_test(build, exe):
         press(TOGGLE)
         base = f'https://127.0.0.1:{port}/app/'
         wait_for(lambda: read(LINK) == base + 'game')
+        check_state(True, True)
         assert read(PIN) and not user.IsWindowEnabled(control(REMOVE))
         assert send(SHARES, 0x0186, 0) == 0
         user.SendMessageW(dialog, 0x0111, SHARES | (1 << 16), control(SHARES))
@@ -123,6 +149,7 @@ def launch_test(build, exe):
         press(TOGGLE)
         wait_for(lambda: user.IsWindowEnabled(control(REMOVE)))
         assert not read(LINK) and not read(PIN)
+        check_state(True, False)
         press(REMOVE)
         assert send(SHARES, 0x018B) == 1
         press(TOGGLE)

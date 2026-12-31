@@ -1,28 +1,99 @@
-:root {color-scheme:dark;font:16px/1.5 system-ui,"Microsoft YaHei",sans-serif;color:#f2f6fa;background:#0c1018}
-* {box-sizing:border-box}
-[hidden] {display:none!important}
-body {margin:0}
-main {display:grid;place-items:center;min-height:100dvh;background:radial-gradient(ellipse at 48% 12%,#16383c,transparent 60%)}
-#login {width:min(420px,92vw);padding:32px 28px 18px;background:#151e29;border:1px solid #35414f;border-radius:20px;box-shadow:0 24px 66px #05070a55}
-.brand,.row,nav,#composer {display:flex;align-items:center;gap:10px}
-.brand {font-weight:650;color:#a2efda;letter-spacing:.02em}
-.symbol {width:22px;height:18px;border:2px solid;border-radius:5px;box-shadow:4px 4px 0 -1px #151e29,5px 5px 0 -1px currentColor;margin:0 4px 5px 0}
-h1 {font-size:25px;margin:28px 0 6px;overflow-wrap:anywhere}
-p,label {font-size:14px;color:#b1bfcd;margin:0 0 26px}
-#status {margin:12px 0 0;min-height:24px;color:#a2efda}
-.row {margin:7px 0}
-input,select,button {font:inherit;padding:.65em .9em;border-radius:9px;border:1px solid #3b4b5c;background:#101822;min-width:0}
-input {flex:1}
-button,select {cursor:pointer}
-button:hover,select:hover {background:#283b4a}
-:focus-visible {outline:2px solid #69e9c8}
-#join,#composer button:first-of-type {font-weight:650;background:#87e8ce;color:#0a2726;border-color:transparent;min-width:5em}
-button:disabled {opacity:.6;cursor:wait}
-#stage {position:fixed;inset:0;background:#080b10;display:grid;grid-template-rows:minmax(0,1fr) auto;user-select:none}
-video {display:block;object-fit:contain;width:100%;height:100%;outline:none!important;touch-action:none}
-nav,#composer {background:#151e29;padding:8px max(8px,env(safe-area-inset-left)) max(8px,env(safe-area-inset-bottom));justify-content:center;font-size:14px;gap:6px}
-nav button,nav select,#composer button {padding:.5em .65em;white-space:nowrap}
-#name {margin:0 auto 0 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#a2efda}
-#quit {color:#ffc4bd}
-#composer {position:absolute;bottom:60px;width:min(96vw,520px);left:50%;transform:translateX(-50%);border-radius:12px;border:1px solid #3b4b5c}
-@media(max-width:400px){#name {display:none}#login {padding-inline:19px}}
+:root {
+  font: 16px/1.5 system-ui, "Microsoft YaHei UI", sans-serif;
+  color: #18243c;
+  background: #f3f6fc;
+  --accent: #3265ed;
+  --muted: #63728c;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body, p, h1 { margin: 0 }
+main {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: 24px 16px;
+  background: radial-gradient(ellipse at center, #fff 0%, transparent 76%),
+              radial-gradient(#dae4f5 .9px, transparent 1px) 0 0 / 20px 20px;
+}
+input, select, button {
+  font: inherit;
+  padding: .65em .9em;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  min-width: 0;
+}
+input { flex: 1 }
+button, select { cursor: pointer }
+button { font-weight: 600; transition: background-color .15s }
+button:disabled { opacity: .68; cursor: wait }
+:focus-visible { outline: 2px solid #7199ff; outline-offset: 3px }
+svg {
+  width: 20px; height: 20px; flex: none;
+  stroke: currentColor; stroke-width: 1.8; fill: none;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+#login {
+  width: min(428px, 100%);
+  min-width: 0;
+  padding: 34px 36px 26px;
+  background: white;
+  border: 1px solid #e2e8f2;
+  border-radius: 22px;
+  box-shadow: 0 20px 60px #1b3e8410, 0 4px 8px #1b3e8405;
+}
+.brand, .security, #join, nav, #composer { display: flex; align-items: center; gap: 10px }
+.brand { font-size: 17px; font-weight: 700; letter-spacing: -.4px }
+.mark { width: 38px; height: 38px; padding: 3px; border-radius: 11px; color: white; background: var(--accent) }
+h1 { font-size: 25px; line-height: 1.4; margin: 30px 0 6px; overflow-wrap: anywhere }
+#app { color: #2254da }
+.hint, .security, #status { color: var(--muted); font-size: 14px }
+label { display: block; margin: 26px 0 8px; font-size: 14px; font-weight: 600 }
+.entry { position: relative; color: var(--muted) }
+.entry svg { position: absolute; top: 14px; left: 14px; pointer-events: none }
+#code { width: 100%; height: 48px; padding-left: 44px; border-color: #d7dfec; color: #18243c }
+#code::placeholder { color: #8994a8 }
+#code:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px #e5edff }
+#join, #composer button:first-of-type { color: white; background: var(--accent) }
+#join { margin-top: 18px; width: 100%; justify-content: center; height: 48px }
+#join:hover, #composer button:first-of-type:hover { background: #2254da }
+#status:not(:empty) { margin-top: 14px; color: #b43549 }
+#join:disabled + #status { color: var(--muted) }
+.security { justify-content: center; gap: 7px; border-top: 1px solid #e6ecf6; margin-top: 26px; padding-top: 20px; font-size: 13px }
+.security svg { color: var(--accent); width: 18px; height: 18px }
+
+/* 播放时保留深色背景，工具栏独占一行，不遮挡远程应用或改变输入坐标。 */
+#stage {
+  position: fixed; inset: 0;
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto;
+  background: #0b101c; color: #eef3ff; color-scheme: dark;
+  user-select: none;
+}
+video { display: block; object-fit: contain; width: 100%; height: 100%; outline: none !important; touch-action: none }
+nav, #composer {
+  padding: 10px max(14px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  background: #141d2f;
+  border-top: 1px solid #29344c;
+  justify-content: center; font-size: 14px; gap: 8px;
+}
+#stage :is(input, select, button) { background: #202c43; color: inherit; border-color: #34435f; border-radius: 8px }
+#stage :is(button, select) { padding: .55em .85em; white-space: nowrap; font-weight: 500 }
+#stage :is(button, select):hover { background: #30405e }
+#name { margin-right: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#name::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin: 0 10px 2px 4px; background: #46d6ac }
+#stage #quit { color: #ffc6cd; background: #3b2432; border-color: #5a3447 }
+#stage #quit:hover { background: #5b3040 }
+#composer {
+  position: absolute; bottom: calc(68px + env(safe-area-inset-bottom));
+  width: min(94vw, 500px); left: 50%; transform: translateX(-50%);
+  padding: 10px; border: 1px solid #34435f; border-radius: 14px; box-shadow: 0 12px 32px #03081644;
+}
+#composer input { font-size: 16px }
+@media(max-width: 480px) {
+  #name { display: none }
+  #login { padding: 28px 22px 22px }
+  nav { gap: 5px; padding-inline: 6px }
+  #stage :is(button, select) { padding-inline: .6em }
+  .security { font-size: 12px }
+}

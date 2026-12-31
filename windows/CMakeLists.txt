@@ -196,14 +196,14 @@ target_link_libraries(TailRemote PRIVATE host comctl32 d2d1 dwrite uiautomationc
 # 将专用页面及现有二进制发送器一同打包，应用共享端无需启动全桌面服务。
 set(app_resources "${CMAKE_CURRENT_BINARY_DIR}/AppViewer.rc")
 configure_file(apps/Viewer.rc.in "${app_resources}" @ONLY NEWLINE_STYLE CRLF)
-add_executable(TailRemote.Apps apps/Main.cpp apps/AppServer.cpp apps/Launcher.cpp apps/Launcher.rc
+add_executable(TailRemote.Apps apps/Main.cpp apps/AppServer.cpp apps/Launcher.cpp apps/LauncherView.cpp apps/Launcher.rc
   "${app_resources}" Packaging/Icon.rc panel/app.manifest)
 # 在链接阶段移除桌面输入和安全序列能力，而不只是依靠运行时分支拦截。
 add_library(app_controls OBJECT host/rtc/Session.cpp host/rtc/Input.cpp host/input/Stylus.cpp)
 target_compile_definitions(app_controls PRIVATE TAILREMOTE_WINDOW_ONLY=1)
 target_include_directories(app_controls PRIVATE ../shared)
 target_link_libraries(app_controls PRIVATE rtc)
-target_link_libraries(TailRemote.Apps PRIVATE app_controls host comctl32)
+target_link_libraries(TailRemote.Apps PRIVATE app_controls host comctl32 d2d1 dwrite dwmapi)
 tv_add_version_rc(TailRemote.Apps "TailRemote Apps" "TailRemote.Apps" "TailRemote.Apps.exe")
 
 add_executable(tailremote-cli host/cli/CliMain.c)
