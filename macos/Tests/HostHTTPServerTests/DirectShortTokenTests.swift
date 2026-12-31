@@ -170,6 +170,30 @@ final class DirectShortTokenTests: XCTestCase {
         XCTAssertEqual(state.json["direct"] as? Bool, true)
     }
 
+    func testCustomCodePersistsAndRequiresExactInput() async throws {
+        let port = try unusedPort()
+        let code = " 0aB-授权码&? " + String(repeating: "z", count: 80)
+        var config = DirectNetworkConfig(enabled: true, port: port)
+        try config.updateCode(code, rotate: false)
+        let settings = root.appendingPathComponent("custom-code.json")
+        try SettingsStore.saveDirectNetwork(config, to: settings)
+        let loaded = SettingsStore.loadDirectNetwork(from: settings)
+        XCTAssertEqual(loaded, config)
+        XCTAssertFalse(loaded.token.contains(code))
+        try await server.configureDirect(loaded)
+        let challenge = try request("/api/state", on: port)
+        XCTAssertEqual(challenge.headers["x-tailremote-auth-mode"], "custom")
+        for attempt in [code.lowercased(), code] {
+            let response = try request("/api/auth", method: "POST", headers: ["Origin": "http://127.0.0.1:\(port)"],
+                                       body: JSONSerialization.data(withJSONObject: ["token": attempt]), on: port)
+            XCTAssertEqual(response.status, attempt == code ? 200 : 401)
+        }
+        try config.updateCode("ABCDEF", rotate: false)
+        XCTAssertFalse(config.acceptsCode("abcdef"))
+        try config.updateCode(nil, rotate: true)
+        XCTAssertTrue(config.customCodeHash.isEmpty && DirectNetworkConfig.isShortToken(config.token))
+    }
+
     func testLegacyHexTokenRemainsExactAndCompatible() async throws {
         let directPort = try unusedPort()
         let legacy = "0123456789abcdef0123456789abcdef"

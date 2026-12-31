@@ -33,6 +33,7 @@ struct Snapshot {
     int displays = 0, connections = 0;
     bool reachable = false, login = false, remoteUnlock = false, writeFailed = false;
     bool directEnabled = false;
+    bool customCode = false; // 只显示是否已设置，面板不读取授权码原文。
     int directPort = 7444;
     std::wstring directError;
     std::vector<DirectAddress> directAddresses;
@@ -149,6 +150,7 @@ inline Snapshot fetch(std::optional<bool> setting) {
     s.remoteUnlock = status.boolean("remoteUnlock", s.remoteUnlock);
     if (auto d = status["direct"]; d.isObject()) {
         s.directEnabled = d.boolean("enabled", false);
+        s.customCode = d.boolean("customCode", false);
         s.directPort = d.i32("port", 7444);
         s.directError = wide(d.str("error"));
         d["addresses"].forEachArray([&](tv::JsonVal a) {

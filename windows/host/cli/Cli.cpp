@@ -88,7 +88,8 @@ void printHelp() {
         "  tailremote status                  Show host status, URL, displays, and online peers\n"
         "  tailremote url                     Print this device's HTTPS remote desktop URL\n"
         "  tailremote update                  Check for updates and install if available\n"
-        "  tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener\n"
+        "  tailremote direct on [--port N] [--token CODE]  Enable Direct Network (LAN / VPN) listener\n"
+        "  tailremote direct set-token CODE   Set a custom Direct Network access code\n"
         "  tailremote direct off              Disable Direct Network listener\n"
         "  tailremote direct rotate-token     Generate a new Direct Network passcode\n"
         "  tailremote display add [--width W] [--height H] [--hidpi]\n"
@@ -181,31 +182,31 @@ std::optional<int> parseIntStrict(std::string_view s) {
     return v;
 }
 
-std::optional<int> intFlag(const std::string& name, const std::vector<std::string>& args) {
-    for (size_t i = 0; i + 1 < args.size(); ++i) {
-        if (args[i] == name) {
-            return parseIntStrict(args[i + 1]);
-        }
-    }
-    return std::nullopt;
-}
-
 int runDirect(const std::vector<std::string>& args) {
     if (args.size() < 3) {
-        return fail("Usage: tailremote direct on [--port N] | off | rotate-token");
+        return fail("Usage: tailremote direct on [--port N] [--token CODE] | off | set-token CODE | rotate-token");
     }
     const std::string& action = args[2];
     auto payloadDoc = MutJsonDoc::object();
     std::optional<bool> setEnabled;
     std::optional<int> setPort;
     bool rotateToken = false;
+    std::optional<std::string> customCode;
     if (action == "on") {
         setEnabled = true;
         payloadDoc.root().set("enabled", true);
-        if (auto port = intFlag("--port", args)) {
-            setPort = *port;
-            payloadDoc.root().set("port", *port);
+        for (size_t i = 3; i < args.size(); ++i) {
+            if (args[i] == "--port" && !setPort && i + 1 < args.size()) {
+                setPort = parseIntStrict(args[++i]);
+                if (!setPort || !isValidDirectPort(*setPort)) return fail("Invalid Direct Network port.");
+                payloadDoc.root().set("port", *setPort);
+            } else if (args[i] == "--token" && !customCode && i + 1 < args.size()) {
+                customCode = args[++i];
+            } else return fail("Usage: tailremote direct on [--port N] [--token CODE]");
         }
+    } else if (action == "set-token") {
+        if (args.size() != 4) return fail("Usage: tailremote direct set-token CODE");
+        customCode = args[3];
     } else if (action == "off") {
         setEnabled = false;
         payloadDoc.root().set("enabled", false);
@@ -216,6 +217,10 @@ int runDirect(const std::vector<std::string>& args) {
         return fail("Unknown direct subcommand: " + action);
     }
 
+    if (customCode) {
+        if (!isValidDirectCode(*customCode)) return fail("Enter a non-blank, single-line access code.");
+        payloadDoc.root().set("customCode", *customCode);
+    }
     auto res = localApi(L"POST", L"/api/direct", payloadDoc.dump(), 10000);
     if (res.status == 0) {
         if (!isHostNotRunningError(res.winHttpError)) {
@@ -231,7 +236,10 @@ int runDirect(const std::vector<std::string>& args) {
                 return fail("Direct port must be between 1024 and 65535 (excluding 7443 and 17581).");
             cfg.port = static_cast<uint16_t>(*setPort);
         }
-        if (rotateToken || (cfg.enabled && cfg.token.empty())) {
+        if (customCode) {
+            if (!setCustomDirectCode(cfg, *customCode)) return fail("Could not set the access code.");
+        } else if (rotateToken || (cfg.enabled && cfg.token.empty())) {
+            cfg.customCodeHash.clear();
             std::string tokErr;
             cfg.token = generateDirectToken(&tokErr);
             if (cfg.token.empty()) return fail(tokErr.empty() ? "Failed to generate random token" : tokErr);

@@ -120,6 +120,7 @@ struct tr_host {
     char hostname[128];
     const char *device_type;
     char direct_token[65];
+    char custom_code_hash[65]; /* 与分享凭据在同一把锁下更新，防止读取到两代数据。 */
     char local_key[65];
     bool local_key_written;
     char url[320];

@@ -274,6 +274,8 @@ static void parse_direct_from_doc(const tr_jv_t *root, tr_direct_settings_t *out
     if (tr_settings_parse_direct_port_jv(tr_jv_get(dn, "port"), 0, &p)) {
         out->port = p;
     }
+    const char *hash = tr_jv_str(tr_jv_get(dn, "customCodeHash"), "");
+    snprintf(out->custom_code_hash, sizeof(out->custom_code_hash), "%s", hash);
     const char *tok = tr_jv_str(tr_jv_get(dn, "token"), NULL);
     if (tok && tok[0]) {
         snprintf(out->token, sizeof(out->token), "%s", tok);
@@ -407,6 +409,7 @@ bool tr_settings_save_direct(const tr_direct_settings_t *cfg) {
     tr_jb_kv_bool(&jb, "enabled", cfg->enabled);
     tr_jb_kv_uint(&jb, "port", cfg->port ? cfg->port : TR_DIRECT_DEFAULT_PORT);
     tr_jb_kv_str(&jb, "token", cfg->token);
+    if (cfg->custom_code_hash[0]) tr_jb_kv_str(&jb, "customCodeHash", cfg->custom_code_hash);
     tr_jb_obj_end(&jb);
     tr_jb_kv_str(&jb, "shareTab", share_tab_direct ? "direct" : "tailscale");
     tr_jb_obj_end(&jb);

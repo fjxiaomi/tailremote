@@ -1,3 +1,4 @@
+import CommonCrypto
 import Darwin
 import Foundation
 import Security
@@ -16,9 +17,13 @@ struct DirectNetworkConfig: Equatable, Sendable {
     var enabled: Bool = false
     var port: UInt16 = defaultPort
     var token: String = ""
+    // 只持久化校验值，分享链接和 Cookie 始终使用独立的随机凭据。
+    private(set) var customCodeHash = ""
 
     var dictionary: [String: Any] {
-        ["enabled": enabled, "port": Int(port), "token": token]
+        var result: [String: Any] = ["enabled": enabled, "port": Int(port), "token": token]
+        if !customCodeHash.isEmpty { result["customCodeHash"] = customCodeHash }
+        return result
     }
 
     init(enabled: Bool = false, port: UInt16 = defaultPort, token: String = "") {
@@ -34,6 +39,55 @@ struct DirectNetworkConfig: Equatable, Sendable {
         self.enabled = enabled
         self.port = UInt16(port)
         self.token = token
+        self.customCodeHash = dict["customCodeHash"] as? String ?? ""
+    }
+
+    static func isValidCode(_ code: String) -> Bool {
+        !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !code.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 })
+    }
+
+    // 使用每次改码都重新生成的分享凭据作盐，按原始 UTF-8 字节派生校验值。
+    private static func codeHash(_ code: String, salt: String) -> String? {
+        guard isValidCode(code), !salt.isEmpty else { return nil }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let result = code.withCString { password in
+            CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), password, code.utf8.count,
+                                  Array(salt.utf8), salt.utf8.count, CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                                  600_000, &bytes, 32)
+        }
+        guard result == kCCSuccess else { return nil }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    // 在线更新与离线配置共用同一套改码和恢复随机码逻辑。
+    mutating func updateCode(_ code: String?, rotate: Bool) throws {
+        if let code {
+            guard !rotate, Self.isValidCode(code) else {
+                throw PlatformError("Invalid custom access code.", status: 400)
+            }
+            var bytes = [UInt8](repeating: 0, count: 16)
+            guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+                throw PlatformError("Failed to generate a share token.", status: 500)
+            }
+            let next = bytes.map { String(format: "%02x", $0) }.joined()
+            guard let hash = Self.codeHash(code, salt: next) else {
+                throw PlatformError("Could not set the access code.", status: 500)
+            }
+            token = next
+            customCodeHash = hash
+        } else if rotate || (enabled && token.isEmpty) {
+            token = Self.generateToken()
+            customCodeHash = ""
+        }
+    }
+
+    func acceptsCode(_ code: String) -> Bool {
+        if customCodeHash.isEmpty {
+            return Self.tokenMatches(code.trimmingCharacters(in: .whitespacesAndNewlines), expected: token)
+        }
+        guard let hash = Self.codeHash(code, salt: token) else { return false }
+        return Self.constantTimeEqual(hash, customCodeHash)
     }
 
     private static let crockfordAlphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ".utf8)

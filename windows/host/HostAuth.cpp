@@ -230,17 +230,29 @@ enum class DirectAuthResult { Wrong, Ok, RateLimited };
 DirectAuthResult attemptDirectTokenAuth(std::mutex& mutex, const DirectConfig& directCfg,
                                         AuthFailures& authFailures, const std::string& peer,
                                         const std::string& candidate, int& retryAfterOut,
-                                        std::string& matchedTokenOut) {
-    const auto now = Clock::now();
-    std::lock_guard lock(mutex);
-    retryAfterOut = rateLimitRetryAfterLocked(authFailures, peer, now);
+                                        std::string& matchedTokenOut, bool manual = false) {
+    std::unique_lock lock(mutex);
+    retryAfterOut = rateLimitRetryAfterLocked(authFailures, peer, Clock::now());
     if (retryAfterOut > 0) return DirectAuthResult::RateLimited;
-    if (directTokenMatches(candidate, directCfg.token)) {
+    bool matches;
+    if (manual && !directCfg.customCodeHash.empty()) {
+        // 密码派生期间释放主机锁，重新加锁后仅允许同一份仍生效的配置签发 Cookie。
+        const auto snapshot = directCfg;
+        lock.unlock();
+        matches = directCodeMatches(candidate, snapshot);
+        lock.lock();
+        retryAfterOut = rateLimitRetryAfterLocked(authFailures, peer, Clock::now());
+        if (retryAfterOut > 0) return DirectAuthResult::RateLimited;
+        matches = matches && directCfg.enabled && snapshot.token == directCfg.token;
+    } else {
+        matches = directTokenMatches(manual ? trim(candidate) : candidate, directCfg.token);
+    }
+    if (matches) {
         clearAuthFailuresLocked(authFailures, peer);
         matchedTokenOut = directCfg.token;
         return DirectAuthResult::Ok;
     }
-    recordAuthFailureLocked(authFailures, peer, now);
+    recordAuthFailureLocked(authFailures, peer, Clock::now());
     return DirectAuthResult::Wrong;
 }
 } // namespace
@@ -300,6 +312,8 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
             replyError(res, "Direct connection required.", 403);
             return http::Server::HandlerResponse::Handled;
         }
+        if (r.path.starts_with("/api/") && !cfgCopy.customCodeHash.empty())
+            res.set_header("X-TailRemote-Auth-Mode", "custom");
         const bool isHTTPS = false;
         const std::string origin = "http://" + host;
         const std::string peer = directPeerIP(r);
@@ -442,8 +456,8 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
         }
         int retryAfter = 0;
         std::string matchedToken;
-        const auto outcome = attemptDirectTokenAuth(mutex, directCfg, authFailures, peer, trim(body.str("token")),
-                                                    retryAfter, matchedToken);
+        const auto outcome = attemptDirectTokenAuth(mutex, directCfg, authFailures, peer, body.str("token"),
+                                                    retryAfter, matchedToken, true);
         if (outcome == DirectAuthResult::RateLimited) {
             replyAuthError(res, "Too many failed attempts. Try again in a minute.", 429, retryAfter);
             return;

@@ -1,4 +1,5 @@
 #include "host/tr_host_internal.h"
+#include "host/tr_direct_code.h"
 #include "tr_settings.h"
 #include "wol/tr_wol.h"
 
@@ -247,6 +248,17 @@ static void test_preconfigured_token_and_ephemeral_fresh_setup(void) {
     assert(tr_jv_is_obj(on_disk));
     assert(strcmp(tr_jv_str(tr_jv_get(on_disk, "deviceId"), ""), dev_id1) == 0);
     tr_json_free(on_disk);
+
+    /* 从磁盘恢复后仍按原文匹配，不对自定义码做大小写转换或截断。 */
+    const char *code = " 0aBc-授权码#?& 012345678901234567890123456789012345678901234567890123456789 ";
+    assert(!tr_direct_code_valid("   ") && !tr_direct_code_valid("a\nb"));
+    assert(tr_direct_code_create(code, loaded.token, loaded.custom_code_hash));
+    assert(tr_settings_save_direct(&loaded));
+    hn = tr_host_create(&normal_cfg);
+    assert(hn && strlen(hn->direct_token) == 32);
+    assert(tr_direct_code_matches(code, hn->direct_token, hn->custom_code_hash));
+    assert(!tr_direct_code_matches(code + 1, hn->direct_token, hn->custom_code_hash));
+    tr_host_destroy(hn);
 
     unsetenv("TAILREMOTE_SETTINGS_PATH");
     cleanup_settings_dir(dir, cfg_dir, settings_path);

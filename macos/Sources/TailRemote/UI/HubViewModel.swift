@@ -487,6 +487,17 @@ final class HubViewModel {
         }
     }
 
+    // 等待主机保存成功后刷新分享地址和二维码，失败时由窗口提示错误。
+    func setDirectCode(_ code: String, completion: @escaping @MainActor (Error?) -> Void) {
+        host.updateDirect(customCode: code) { [weak self] result in
+            self?.refreshLocal()
+            switch result {
+            case .success: completion(nil)
+            case .failure(let error): completion(error)
+            }
+        }
+    }
+
     func rotateDirectToken() {
         host.updateDirect(rotateToken: true) { [weak self] result in
             if case .failure(let error) = result {

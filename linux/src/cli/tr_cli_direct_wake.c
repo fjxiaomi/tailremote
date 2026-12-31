@@ -1,5 +1,6 @@
 #include "cli/tr_cli.h"
 #include "host/tr_host.h"
+#include "host/tr_direct_code.h"
 #include "tr_settings.h"
 #include "tr_tailscale.h"
 #include "wol/tr_wol.h"
@@ -61,12 +62,12 @@ static void print_direct_summary(bool enabled, uint16_t port, const char *token,
 }
 
 static void print_direct_usage(FILE *stream) {
-    fprintf(stream, "Usage: tailremote direct on [--port N] | off | rotate-token | port <N> | status | token\n");
+    fprintf(stream, "Usage: tailremote direct on [--port N] [--token CODE] | off | set-token CODE | rotate-token | port <N> | status | token\n");
 }
 
 int tr_cli_cmd_direct(int argc, char **argv) {
     if (argc < 1) {
-        return tr_cli_fail("Usage: tailremote direct on [--port N] | off | rotate-token | port <N> | status | token");
+        return tr_cli_fail("Usage: tailremote direct on [--port N] [--token CODE] | off | set-token CODE | rotate-token | port <N> | status | token");
     }
 
     const char *action = argv[0];
@@ -103,6 +104,7 @@ int tr_cli_cmd_direct(int argc, char **argv) {
     bool has_port = false;
     int set_port = 0;
     bool rotate_token = false;
+    const char *custom_code = NULL;
 
     if (strcmp(action, "on") == 0 || strcmp(action, "enable") == 0) {
         has_enabled = true;
@@ -113,12 +115,17 @@ int tr_cli_cmd_direct(int argc, char **argv) {
                     return tr_cli_fail("Invalid --port value.");
                 }
                 has_port = true;
+            } else if (strcmp(argv[i], "--token") == 0 && !custom_code && i + 1 < argc) {
+                custom_code = argv[++i];
             } else {
                 char msg[160];
                 snprintf(msg, sizeof(msg), "Unknown option: %s", argv[i]);
                 return tr_cli_fail(msg);
             }
         }
+    } else if (strcmp(action, "set-token") == 0) {
+        if (argc != 2) return tr_cli_fail("Usage: tailremote direct set-token CODE");
+        custom_code = argv[1];
     } else if (strcmp(action, "off") == 0 || strcmp(action, "disable") == 0) {
         if (argc > 1) return tr_cli_fail("Unexpected argument for `tailremote direct off`.");
         has_enabled = true;
@@ -137,6 +144,9 @@ int tr_cli_cmd_direct(int argc, char **argv) {
         return tr_cli_fail(msg);
     }
 
+    if (custom_code && !tr_direct_code_valid(custom_code)) {
+        return tr_cli_fail("Enter a non-blank, single-line access code.");
+    }
     if (has_port && !tr_settings_is_valid_direct_port(set_port, host_port)) {
         return tr_cli_fail("Direct port must be between 1024 and 65535 (excluding 7443 and 17581).");
     }
@@ -146,6 +156,7 @@ int tr_cli_cmd_direct(int argc, char **argv) {
     tr_jb_obj_begin(&jb);
     if (has_enabled) tr_jb_kv_bool(&jb, "enabled", set_enabled);
     if (has_port) tr_jb_kv_int(&jb, "port", set_port);
+    if (custom_code) tr_jb_kv_str(&jb, "customCode", custom_code);
     if (rotate_token) tr_jb_kv_bool(&jb, "rotateToken", true);
     tr_jb_obj_end(&jb);
     size_t jlen = 0;
@@ -169,7 +180,11 @@ int tr_cli_cmd_direct(int argc, char **argv) {
         if (cfg.port == 0) cfg.port = TR_DIRECT_DEFAULT_PORT;
         if (has_enabled) cfg.enabled = set_enabled;
         if (has_port) cfg.port = (uint16_t)set_port;
-        if (rotate_token || (cfg.enabled && !cfg.token[0])) {
+        if (custom_code) {
+            if (!tr_direct_code_create(custom_code, cfg.token, cfg.custom_code_hash))
+                return tr_cli_fail("Could not set the access code.");
+        } else if (rotate_token || (cfg.enabled && !cfg.token[0])) {
+            cfg.custom_code_hash[0] = '\0';
             char prev_tok[65];
             snprintf(prev_tok, sizeof(prev_tok), "%s", cfg.token);
             bool generated = false;

@@ -280,6 +280,46 @@ class HTTPContract(unittest.TestCase):
         self.assertEqual(self.request(headers={'Tailscale-Funnel-Request':'true'},port=p)[0],403)
         r = self.post('/api/auth',json.dumps({'token':token}).encode(),headers={'Origin':origin},port=p)
         self.assertEqual(r[0],200); self.assertIn('tr_direct='+token,r[1]['set-cookie'])
+    def test_custom_direct_code(self):
+        p, old = self.enable()
+        origin = {'Origin': f'http://127.0.0.1:{p}'}
+        def auth(code):
+            return self.post('/api/auth', json.dumps({'token': code}).encode(), headers=origin, port=p)
+        def status(token):
+            return self.request('/api/status', headers={'Cookie': 'tr_direct=' + token}, port=p)
+
+        code = ' 0aBc-授权码#?&=;' + 'x' * 80 + ' '
+        cfg = self.direct(customCode=code)
+        self.assertTrue(cfg['customCode'])
+        self.assertNotIn('customCodeHash', cfg)
+        self.assertNotIn(code, json.dumps(cfg, ensure_ascii=False))
+        self.assertEqual(status(old)[0], 401)
+        self.assertEqual(self.request('/api/status', port=p)[1]['x-tailremote-auth-mode'], 'custom')
+        self.assertEqual(auth(code.strip())[0], 401)
+        self.assertEqual(auth(old)[0], 401)
+        result = auth(code)
+        self.assertEqual(result[0], 200)
+        self.assertIn('tr_direct=' + cfg['token'], result[1]['set-cookie'])
+        self.assertEqual(status(cfg['token'])[0], 200)
+        self.assertIn('set-cookie', self.request('/?token=' + cfg['token'], port=p)[1])
+        for bad in ('', '  ', 'a\nb', 'a\0b', 123, None):
+            self.assertEqual(self.post('/api/direct', json.dumps({'customCode': bad}).encode())[0], 400)
+        self.assertEqual(self.post('/api/direct', b'{"customCode":"abc","rotateToken":true}')[0], 400)
+        self.assertEqual(self.direct()['token'], cfg['token'])
+        changed = self.direct(customCode='ABCDEF')
+        self.assertEqual(status(cfg['token'])[0], 401)
+        self.assertEqual(auth('abcdef')[0], 401)
+        self.assertEqual(auth('ABCDEF')[0], 200)
+        self.direct(customCode='7', enabled=False)
+        self.direct()
+        self.assertEqual(auth('7')[0], 200)
+        random = self.direct(rotateToken=True)
+        self.assertFalse(random['customCode'])
+        self.assertEqual(len(random['token']), 6)
+        self.assertEqual(status(changed['token'])[0], 401)
+        self.assertEqual(auth('7')[0], 401)
+        self.assertEqual(auth(random['token'].lower())[0], 200)
+
     def test_direct_file_auth_origin(self):
         p, token = self.enable(); cookie = {'Cookie':'tr_direct='+token}; origin=f'http://127.0.0.1:{p}'
         b=payload(32768); (self.files/'文件 café.png').write_bytes(b)

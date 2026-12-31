@@ -457,7 +457,14 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
                     return replyError(res, "Direct port must be between 1024 and 65535 (excluding 7443 and 17581).", 400);
                 next.port = static_cast<uint16_t>(p);
             }
-            if (body.boolean("rotateToken", false) || (next.enabled && next.token.empty())) {
+            const bool rotate = body.boolean("rotateToken", false);
+            if (body.contains("customCode")) {
+                const auto code = body.str("customCode");
+                if (rotate || !body["customCode"].isString() || !isValidDirectCode(code))
+                    return replyError(res, "Enter a non-blank, single-line access code without rotateToken.", 400);
+                if (!setCustomDirectCode(next, code)) return replyError(res, "Could not set the access code.", 500);
+            } else if (rotate || (next.enabled && next.token.empty())) {
+                next.customCodeHash.clear();
                 std::string tokErr;
                 next.token = generateDirectToken(&tokErr);
                 if (next.token.empty()) return replyError(res, tokErr.empty() ? "Failed to generate random token" : tokErr, 500);

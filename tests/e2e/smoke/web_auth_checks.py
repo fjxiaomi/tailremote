@@ -12,11 +12,17 @@ from .web_harness import Diagnostics, SmokeHTTPHandler
 
 
 class AuthSmokeHTTPHandler(SmokeHTTPHandler):
+    custom_code = None
     auth_active = False
     auth_accepted = False
     auth_requests = []
     auth_gate = threading.Event()
     auth_seen = threading.Event()
+
+    def end_headers(self):
+        if self.custom_code is not None:
+            self.send_header('X-TailRemote-Auth-Mode', 'custom')
+        super().end_headers()
 
     def do_GET(self):
         if self.path == '/api/status' and self.auth_active and not self.auth_accepted:
@@ -31,7 +37,7 @@ class AuthSmokeHTTPHandler(SmokeHTTPHandler):
             self.auth_requests.append(token)
             self.auth_seen.set()
             self.auth_gate.wait(10)
-            type(self).auth_accepted = token in ('ABCDEF', 'abcdef0123456789' * 4)
+            type(self).auth_accepted = token == self.custom_code if self.custom_code is not None else token in ('ABCDEF', 'abcdef0123456789' * 4)
             self._send_json({} if self.auth_accepted else {'error': 'Invalid access token'},
                             200 if self.auth_accepted else 401)
             return
@@ -193,6 +199,22 @@ def run_auth_checks(ws_url, url, handler):
         type_text('abc')
         screen('desktop-dark')
         screen('mobile-dark', 390, 844)
+        # 超过六位时仍需等待确认，失败后保留输入模式并清空原值。
+        handler.custom_code = ' 01aB-中文 #&?123 '
+        handler.auth_accepted = False
+        cdp.call('Page.navigate', {'url': url}, session_id=session)
+        wait("document.activeElement?.id === 'customCode'")
+        assert js("!document.querySelector('.authCode').checkVisibility() && document.getElementById('customConnect').disabled")
+        before = len(handler.auth_requests)
+        type_text('ABCDEF')
+        assert len(handler.auth_requests) == before
+        js("document.getElementById('customConnect').click()")
+        wait("document.activeElement.id === 'customCode' && !document.activeElement.value && document.activeElement.getAttribute('aria-invalid') === 'true'")
+        type_text(handler.custom_code)
+        assert handler.auth_requests[before:] == ['ABCDEF']
+        js("document.getElementById('authForm').requestSubmit()")
+        wait("document.getElementById('authForm').hidden")
+        assert handler.auth_requests[before:] == ['ABCDEF', handler.custom_code]
         with diag.lock:
             unexpected = [error for error in diag.http_errors
                           if error not in (f'HTTP 401 {url}api/status', f'HTTP 401 {url}api/auth')]
@@ -200,6 +222,7 @@ def run_auth_checks(ws_url, url, handler):
                 diag.console_errors, diag.page_errors, unexpected)
         print('web_smoke.py: access code typing, navigation, paste, submit, rejection, IME, legacy, design, layout PASS')
     finally:
+        handler.custom_code = None
         handler.auth_active = False
         handler.auth_gate.set()
         cdp.call('Target.closeTarget', {'targetId': target})

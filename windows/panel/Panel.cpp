@@ -46,7 +46,7 @@ std::optional<QrCode> qr;
 
 static std::vector<int> focusOrder() {
     std::vector<int> order{TabTailscale, TabDirect, WinMinBtn, WinCloseBtn, Copy, TsOpenConsole, TsGetTailscale,
-                           TsCopyAiBtn, DirPortPill, DirToggle, DirCopyAiBtn, DirAddrCombo, DirCopyBtn, DirResetBtn};
+                           TsCopyAiBtn, DirPortPill, DirToggle, DirCopyAiBtn, DirAddrCombo, DirCopyBtn, DirResetBtn, DirCodeBtn};
     for (int id = FirstPeer; id < int(controls.size()); ++id) order.push_back(id);
     order.insert(order.end(), {FooterVersion, RemoteUnlock, Login});
     return order;
@@ -532,7 +532,7 @@ int runPanel(HINSTANCE instance, std::wstring_view argStr, int show) {
                 continue;
             }
             if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
-                applyPortFromPopover();
+                applyDirectPopover();
                 continue;
             }
         }

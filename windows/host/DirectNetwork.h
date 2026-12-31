@@ -11,7 +11,10 @@ struct DirectConfig {
     static constexpr uint16_t kDefaultPort = 7444;
     bool enabled = false;
     uint16_t port = kDefaultPort;
+    // 随机模式下兼作短码，自定义模式下仅用于分享链接和 Cookie。
     std::string token;
+    // 非空表示启用自定义码，只在本地配置中保存带盐校验值。
+    std::string customCodeHash;
 };
 
 struct DirectInterface {
@@ -22,6 +25,9 @@ struct DirectInterface {
 
 bool isValidDirectPort(int port);
 std::string generateDirectToken(std::string* err = nullptr);
+bool isValidDirectCode(std::string_view code);
+bool setCustomDirectCode(DirectConfig& cfg, std::string_view code);
+bool directCodeMatches(std::string_view candidate, const DirectConfig& cfg);
 bool isShortDirectToken(std::string_view token);
 std::string normalizeShortDirectCandidate(std::string_view candidate);
 bool directTokenMatches(std::string_view candidate, std::string_view expected);
@@ -29,6 +35,7 @@ bool constantTimeEqual(std::string_view a, std::string_view b);
 
 DirectConfig parseDirectConfig(JsonVal root, bool tailscaleInstalled);
 DirectConfig loadDirectConfig();
+void writeDirectConfig(MutJsonVal root, const DirectConfig& cfg);
 bool saveDirectConfig(const DirectConfig& cfg, std::string* err = nullptr);
 
 bool isExcludedDirectIPv4(std::string_view ip);

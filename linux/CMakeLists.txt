@@ -24,6 +24,7 @@ set(TAILRTC_CRYPTO_BACKEND "openssl" CACHE STRING "" FORCE)
 set(TAILRTC_DTLS_SERVER_ONLY ON CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc" "${CMAKE_CURRENT_BINARY_DIR}/tailrtc")
 
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(DRM REQUIRED libdrm)
@@ -135,6 +136,7 @@ set(TR_LINUX_SOURCES
   ${TR_WOL_SOURCES}
   src/mdns/tr_mdns.c
   src/host/tr_host.c
+  src/host/tr_direct_code.c
   src/host/tr_host_lock.c
   src/host/tr_host_tailscale.c
   src/host/tr_host_http.c
@@ -375,6 +377,7 @@ if(BUILD_TESTING)
   add_executable(test_direct_token_persistence
     tests/contracts/test_direct_token_persistence.c
     src/host/tr_host.c
+    src/host/tr_direct_code.c
     src/tr_settings.c
     src/tr_json.c
   )
@@ -391,7 +394,7 @@ if(BUILD_TESTING)
     -Wall -Wextra -Werror
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
-  target_link_libraries(test_direct_token_persistence PRIVATE tailhttp pthread)
+  target_link_libraries(test_direct_token_persistence PRIVATE tailhttp pthread OpenSSL::Crypto)
   add_test(NAME test_direct_token_persistence COMMAND test_direct_token_persistence)
 
   add_executable(test_cli_subcommands
@@ -616,6 +619,7 @@ if(BUILD_TESTING)
   add_executable(test_peers_auth
     tests/test_peers_auth.c
     src/host/tr_host_http.c
+    src/host/tr_direct_code.c
     src/host/tr_host_peers.c
     src/host/tr_host_status.c
     src/mdns/tr_mdns.c
@@ -641,7 +645,7 @@ if(BUILD_TESTING)
     -Wall -Wextra -Werror
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
-  target_link_libraries(test_peers_auth PRIVATE tailhttp dl pthread)
+  target_link_libraries(test_peers_auth PRIVATE tailhttp dl pthread OpenSSL::Crypto)
   add_test(NAME test_peers_auth COMMAND test_peers_auth)
 
   add_executable(test_mdns

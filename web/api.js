@@ -113,6 +113,9 @@ export async function api(path, method = 'GET', body, { signal } = {}) {
     error.status = response.status;
     error.code = data.code;
     error.authRequired = Boolean(data.authRequired);
+    if (error.authRequired || response.status === 401) {
+      error.customCode = response.headers.get('X-TailRemote-Auth-Mode') === 'custom';
+    }
     error.detail = rawError || `HTTP ${response.status}`;
     throw error;
   }

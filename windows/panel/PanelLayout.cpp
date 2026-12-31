@@ -326,6 +326,9 @@ void layout() {
     putScrollable(NoInterface, 36, cardTop + 92 + dirErrShift, std::min(260, width - 160), 20);
     putScrollable(DirCopyBtn, 36, cardTop + 127 + dirErrShift, 116, 30);
     putScrollable(DirResetBtn, 160, cardTop + 127 + dirErrShift, 34, 30);
+    // 关闭监听时也允许先设置授权码，避免首次启用时短暂使用随机码。
+    if (model.directEnabled) putScrollable(DirCodeBtn, 202, cardTop + 127 + dirErrShift, 128, 30);
+    else putScrollable(DirCodeBtn, width - 216, cardTop + 10, 128, 26);
     putScrollable(DirQrBtn, width - 36 - 88, cardTop + 78 + dirErrShift, 88, 88);
 
     layoutDevices();
@@ -512,6 +515,7 @@ void render(bool forceLayout) {
     const bool hasDirectErr = !model.directError.empty();
     set(DirectTitle, T(tv::i18n::Key::DirectCardTitle));
     set(DirPortPill, L":" + std::to_wstring(model.directPort));
+    set(DirCodeBtn, T(model.customCode ? tv::i18n::Key::DirectChangeCode : tv::i18n::Key::DirectSetCode));
     std::wstring sub = hasDirectErr        ? T(tv::i18n::Key::AiDirectFailed)
                      : model.directEnabled ? T(tv::i18n::Key::DirectSubtitleActive)
                                            : T(tv::i18n::Key::DirectSubtitleInactive);
@@ -554,6 +558,7 @@ void render(bool forceLayout) {
     showIfChanged(NoInterface, showExpanded && model.directAddresses.empty());
     showIfChanged(DirCopyBtn, showExpanded);
     showIfChanged(DirResetBtn, showExpanded);
+    showIfChanged(DirCodeBtn, showDirect);
     showIfChanged(DirQrBtn, showExpanded && directQr.has_value());
 
     enableIfChanged(DirToggle, model.reachable);
@@ -561,6 +566,7 @@ void render(bool forceLayout) {
     enableIfChanged(DirPortPill, model.reachable);
     enableIfChanged(DirCopyBtn, showExpanded && !share.empty());
     enableIfChanged(DirResetBtn, showExpanded && model.reachable);
+    enableIfChanged(DirCodeBtn, showDirect && model.reachable);
     enableIfChanged(DirQrBtn, showExpanded && directQr.has_value());
 
     if (model.directEnabled != c.directEnabled) {

@@ -20,6 +20,7 @@ typedef struct {
     bool has_enabled;
     uint16_t port;
     char token[65];
+    char custom_code_hash[65]; /* 为空时使用原有随机码。 */
 } tr_direct_settings_t;
 
 bool tr_settings_config_dir(char *out, size_t cap);

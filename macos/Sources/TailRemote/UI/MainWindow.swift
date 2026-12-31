@@ -242,6 +242,12 @@ final class HubViewController: NSViewController {
         directCard.onSelectAddress = { [weak self] in self?.model.selectedDirectAddress = $0 }
         directCard.onCopyLink = { [weak self] in self?.model.copyDirectURL() }
         directCard.onRotateToken = { [weak self] in self?.model.rotateDirectToken() }
+        directCard.onSetCode = { [weak self] code in
+            self?.model.setDirectCode(code) { [weak self] error in
+                guard let error, let window = self?.view.window else { return }
+                NSAlert(error: error).beginSheetModal(for: window)
+            }
+        }
         directCard.onCopyErrorForAI = { [weak self] in self?.model.copyTroubleshootingForAI(.direct) }
         directCard.onSetPort = { [weak self] port, done in
             guard let self else { done(nil); return }

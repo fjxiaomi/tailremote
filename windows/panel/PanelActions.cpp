@@ -572,7 +572,11 @@ void activate(int id) {
         return;
     }
     case DirPortPill: {
-        openPortPopover();
+        openDirectPopover(false);
+        return;
+    }
+    case DirCodeBtn: {
+        openDirectPopover(true);
         return;
     }
     case DirAddrCombo: {

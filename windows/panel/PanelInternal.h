@@ -72,6 +72,7 @@ enum ID {
     TsCopyAiBtn = 32,
     DirCopyAiBtn = 33,
     TsGetTailscale = 34,
+    DirCodeBtn = 35,
     StatusLabel, SectionLabel, HostLabel, HintLabel, DirectTitle, DirectSubtitle, NoInterface,
     PeersTitle, EmptyLabel, FirstPeer
 };
@@ -122,6 +123,7 @@ struct DialogState {
     std::wstring portHintText;
     bool portHintError = false;
     bool portApplying = false;
+    bool editingCode = false; // 端口和授权码共用弹窗，打开时确定本次提交的字段。
 
     std::optional<tv::updater::UpdateInfo> activeUpdateInfo;
     std::string activeUpdateCurrentVer;
@@ -195,8 +197,8 @@ struct PopupMenuItem {
 // Dialog window procs & launchers implemented in PanelDialogs.cpp
 UINT showPopupMenu(HWND owner, int screenX, int screenY, const std::vector<PopupMenuItem> &items);
 LRESULT CALLBACK portProc(HWND w, UINT msg, WPARAM a, LPARAM b);
-void openPortPopover();
-void applyPortFromPopover();
+void openDirectPopover(bool editingCode);
+void applyDirectPopover();
 LRESULT CALLBACK vddProc(HWND w, UINT msg, WPARAM a, LPARAM b);
 void openVddDialog();
 void startUpdateCheck(bool manual);

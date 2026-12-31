@@ -78,6 +78,9 @@ extension AppLanguage {
     direct.active
     direct.inactive
     direct.rotateHelp
+    direct.setCode
+    direct.codeHint
+    direct.cancel
     direct.portTooltip
     direct.portTitle
     direct.portApply
@@ -155,6 +158,9 @@ extension AppLanguage {
         All interfaces active · choose an address to share
         Also allow Wi-Fi, EasyTier, NetBird, or WireGuard
         Reset access token and sign out existing browsers
+        Set access code
+        Case sensitive. Saving replaces the link and disconnects viewers.
+        Cancel
         Click to change port
         Direct Network Port
         Apply
@@ -230,6 +236,9 @@ extension AppLanguage {
         所有网络已就绪 · 选择要共享的地址
         同时支持 Wi-Fi、EasyTier、NetBird 或 WireGuard
         重置访问口令并断开已连接的浏览器
+        设置授权码
+        区分大小写，不限六位。保存后旧链接失效，已连接的设备将断开。
+        取消
         点击修改端口
         直连网络端口
         应用
@@ -305,6 +314,9 @@ extension AppLanguage {
         所有介面已啟用 · 選擇要分享的位址
         同時支援 Wi-Fi、EasyTier、NetBird 或 WireGuard
         重設存取權杖並登出現有瀏覽器
+        設定授權碼
+        區分大小寫，不限六位。儲存後舊連結失效，已連線的裝置將中斷。
+        取消
         點擊變更連接埠
         直連網路連接埠
         套用
@@ -380,6 +392,9 @@ extension AppLanguage {
         全インターフェース有効 · 共有するアドレスを選択
         Wi-Fi、EasyTier、NetBird、WireGuard にも対応
         アクセストークンをリセットし、接続中のブラウザを切断
+        コードを設定
+        大文字と小文字を区別します。保存するとリンクが更新され、接続が切れます。
+        キャンセル
         クリックしてポートを変更
         ダイレクト接続ポート
         適用
@@ -455,6 +470,9 @@ extension AppLanguage {
         모든 네트워크 활성 · 공유할 주소 선택
         Wi-Fi, EasyTier, NetBird, WireGuard 연결도 허용
         액세스 토큰 재설정 및 기존 브라우저 로그아웃
+        코드 설정
+        대소문자를 구분합니다. 저장하면 링크가 바뀌고 연결이 끊어집니다.
+        취소
         클릭하여 포트 변경
         직접 연결 포트
         적용
@@ -530,6 +548,9 @@ extension AppLanguage {
         Alle Schnittstellen aktiv · Adresse zum Teilen wählen
         Auch WLAN, EasyTier, NetBird oder WireGuard zulassen
         Zugriffstoken zurücksetzen und aktive Browser abmelden
+        Code festlegen
+        Groß-/Kleinschreibung beachten. Speichern erneuert den Link und trennt Verbindungen.
+        Abbrechen
         Zum Ändern des Ports klicken
         Direktnetzwerk-Port
         Übernehmen
@@ -605,6 +626,9 @@ extension AppLanguage {
         Toutes les interfaces actives · choisissez une adresse
         Autoriser aussi Wi-Fi, EasyTier, NetBird ou WireGuard
         Réinitialiser le jeton et déconnecter les navigateurs
+        Définir le code
+        Respectez la casse. Enregistrer remplace le lien et déconnecte les utilisateurs.
+        Annuler
         Cliquer pour modifier le port
         Port du réseau direct
         Appliquer
@@ -680,6 +704,9 @@ extension AppLanguage {
         Todas las interfaces activas · elige una dirección
         Permitir también Wi-Fi, EasyTier, NetBird o WireGuard
         Restablecer token y cerrar sesiones activas
+        Definir código
+        Distingue mayúsculas. Al guardar se sustituye el enlace y se desconecta a los usuarios.
+        Cancelar
         Haz clic para cambiar el puerto
         Puerto de red directa
         Aplicar
@@ -755,6 +782,9 @@ extension AppLanguage {
         Todas as interfaces ativas · escolha um endereço
         Permitir também Wi-Fi, EasyTier, NetBird ou WireGuard
         Redefinir token de acesso e desconectar navegadores
+        Definir código
+        Diferencia maiúsculas. Ao salvar, o link muda e os usuários são desconectados.
+        Cancelar
         Clique para alterar a porta
         Porta de rede direta
         Aplicar

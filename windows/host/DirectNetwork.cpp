@@ -109,6 +109,49 @@ std::string generateDirectToken(std::string* err) {
     return out;
 }
 
+// 只接受可由单行输入框原样提交的非空白授权码，保留大小写、符号和首尾空格。
+bool isValidDirectCode(std::string_view code) {
+    return code.find_first_not_of(" \t\v\f") != std::string_view::npos &&
+           code.find_first_of("\r\n\0", 0, 3) == std::string_view::npos;
+}
+
+static std::string directHex(const uint8_t* bytes, size_t count) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(count * 2);
+    for (size_t i = 0; i < count; ++i) {
+        hex.push_back(digits[bytes[i] >> 4]);
+        hex.push_back(digits[bytes[i] & 15]);
+    }
+    return hex;
+}
+
+// 每次设置都生成独立的分享凭据，同时用它作 PBKDF2 的盐，避免保存或分享明文授权码。
+static std::string directCodeHash(std::string_view code, std::string_view salt) {
+    uint8_t hash[32]{};
+    if (!isValidDirectCode(code) || salt.empty() ||
+        BCryptDeriveKeyPBKDF2(BCRYPT_HMAC_SHA256_ALG_HANDLE,
+            (PUCHAR)code.data(), static_cast<ULONG>(code.size()),
+            (PUCHAR)salt.data(), static_cast<ULONG>(salt.size()), 600000, hash, sizeof(hash), 0) != 0) return {};
+    return directHex(hash, sizeof(hash));
+}
+
+bool setCustomDirectCode(DirectConfig& cfg, std::string_view code) {
+    uint8_t bytes[16]{};
+    if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return false;
+    auto token = directHex(bytes, sizeof(bytes));
+    auto hash = directCodeHash(code, token);
+    if (hash.empty()) return false;
+    cfg.token = std::move(token);
+    cfg.customCodeHash = std::move(hash);
+    return true;
+}
+
+bool directCodeMatches(std::string_view candidate, const DirectConfig& cfg) {
+    if (cfg.customCodeHash.empty()) return directTokenMatches(candidate, cfg.token);
+    return constantTimeEqual(directCodeHash(candidate, cfg.token), cfg.customCodeHash);
+}
+
 bool isShortDirectToken(std::string_view token) {
     if (token.size() != kShortDirectTokenLen) return false;
     for (char c : token) {
@@ -164,6 +207,7 @@ DirectConfig parseDirectConfig(JsonVal root, bool tailscaleInstalled) {
     int port = sub.i32("port", int(DirectConfig::kDefaultPort));
     cfg.port = isValidDirectPort(port) ? static_cast<uint16_t>(port) : DirectConfig::kDefaultPort;
     cfg.token = sub.str("token");
+    cfg.customCodeHash = sub.str("customCodeHash");
     return cfg;
 }
 
@@ -172,13 +216,17 @@ DirectConfig loadDirectConfig() {
     return parseDirectConfig(doc.root(), isTailscaleInstalled());
 }
 
+// 设置文件专用，只写入分享凭据和校验值，切回随机码时移除旧校验值。
+void writeDirectConfig(MutJsonVal root, const DirectConfig& cfg) {
+    auto sub = root.addObj("directNetwork");
+    sub.set("enabled", cfg.enabled)
+       .set("port", cfg.port)
+       .set("token", cfg.token);
+    if (!cfg.customCodeHash.empty()) sub.set("customCodeHash", cfg.customCodeHash);
+}
+
 bool saveDirectConfig(const DirectConfig& cfg, std::string* err) {
-    return settings::update([&](MutJsonVal root) {
-        auto sub = root.addObj("directNetwork");
-        sub.set("enabled", cfg.enabled)
-           .set("port", cfg.port)
-           .set("token", cfg.token);
-    }, err);
+    return settings::update([&](MutJsonVal root) { writeDirectConfig(root, cfg); }, err);
 }
 
 namespace {
@@ -378,7 +426,7 @@ void writeDirectStatus(MutJsonVal payload, const DirectConfig& cfg, const std::s
     }
     if (!error.empty()) payload.set("error", error);
     if (includeToken && !cfg.token.empty()) {
-        payload.set("token", cfg.token);
+        payload.set("token", cfg.token).set("customCode", !cfg.customCodeHash.empty());
         auto urls = payload.addArr("urls");
         for (const auto& u : shareUrls) urls.push(u);
     }

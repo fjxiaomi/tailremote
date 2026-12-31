@@ -1,4 +1,5 @@
 #include "tr_host_internal.h"
+#include "tr_direct_code.h"
 #include "tr_serve_error_log.h"
 #include "tr_settings.h"
 #include "wol/tr_wol.h"
@@ -445,10 +446,18 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
         }
         if (ds.token[0]) {
             snprintf(host->direct_token, sizeof(host->direct_token), "%s", ds.token);
+            memcpy(host->custom_code_hash, ds.custom_code_hash, sizeof(host->custom_code_hash));
         }
     }
-    if (cfg->direct_token && cfg->direct_token[0]) {
-        snprintf(host->direct_token, sizeof(host->direct_token), "%s", cfg->direct_token);
+    if (cfg->direct_token) {
+        /* 兼容旧版 --direct --token 的短码 Cookie。其他输入不截断，也不拼入 HTTP 头。 */
+        if (tr_host_is_short_direct_token(cfg->direct_token)) {
+            snprintf(host->direct_token, sizeof(host->direct_token), "%s", cfg->direct_token);
+            host->custom_code_hash[0] = '\0';
+        } else if (!tr_direct_code_create(cfg->direct_token, host->direct_token, host->custom_code_hash)) {
+            free(host);
+            return NULL;
+        }
     } else if (!host->direct_token[0]) {
         if (tr_host_generate_direct_token(host->direct_token, sizeof(host->direct_token)) != 0) {
             free(host);

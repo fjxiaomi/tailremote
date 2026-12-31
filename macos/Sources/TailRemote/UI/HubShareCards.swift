@@ -415,6 +415,7 @@ final class DirectShareCard: NSObject {
     var onSelectAddress: ((String) -> Void)?
     var onCopyLink: (() -> Void)?
     var onRotateToken: (() -> Void)?
+    var onSetCode: ((String) -> Void)?
     var onSetPort: ((UInt16, @escaping @MainActor (String?) -> Void) -> Void)?
     var onCopyErrorForAI: (() -> Void)? {
         get { aiCopyButton.onClick }
@@ -441,6 +442,7 @@ final class DirectShareCard: NSObject {
     private let interfaceLabel = HubTheme.makeLabel("", size: 12.5, weight: .medium, monospaced: true)
     private let interfaceChevron = HubTheme.makeSymbolView("chevron.up.down", size: 10, weight: .semibold, tint: .secondaryLabelColor)
     private let copyButton = ModernButton(variant: .primary, compact: false)
+    private let codeButton = ModernButton(variant: .icon, compact: true, leadingSymbol: "key")
     private let rotateButton = ModernButton(variant: .icon, compact: false, leadingSymbol: "arrow.clockwise")
     private let aiCopyButton = ModernButton(variant: .secondary, compact: true, title: AppLanguage.shared.t("ai.copy"))
     private let aiRow = HubTheme.makeStack(orientation: .horizontal, alignment: .centerY, spacing: 8)
@@ -467,7 +469,8 @@ final class DirectShareCard: NSObject {
         portPill.hoverFill = (.labelColor, 0.06, 0.11)
         portPill.onClick = { [weak self] in self?.togglePortPopover() }
 
-        let titleRow = HubTheme.makeStack([titleLabel, portPill], orientation: .horizontal, alignment: .centerY, spacing: 6)
+        codeButton.onClick = { [weak self] in self?.editCode() }
+        let titleRow = HubTheme.makeStack([titleLabel, portPill, codeButton], orientation: .horizontal, alignment: .centerY, spacing: 6)
         subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let headerTextStack = HubTheme.makeStack([titleRow, subtitleLabel], orientation: .vertical, alignment: .leading, spacing: 2)
@@ -547,6 +550,8 @@ final class DirectShareCard: NSObject {
         portLabel.stringValue = ":\(state.directPort)"
         portPill.customAccessibilityLabel = "\(lang.t("direct.portTitle")) :\(state.directPort)"
         portPill.toolTip = lang.t("direct.portTooltip")
+        codeButton.toolTip = lang.t("direct.setCode")
+        codeButton.customAccessibilityLabel = lang.t("direct.setCode")
         iconBadge.configure(symbol: "network", tone: state.directEnabled ? .accent : .muted)
 
         if state.directError != nil {
@@ -596,6 +601,30 @@ final class DirectShareCard: NSObject {
         rotateButton.toolTip = rotateHelp
         rotateButton.customAccessibilityLabel = rotateHelp
         qrBadge.update(url: state.directQRURL)
+    }
+
+    // 设置码与重置分享链接分开操作，取消弹窗不会变更已有凭据。
+    private func editCode() {
+        guard let window = view.window else { return }
+        let lang = AppLanguage.shared
+        let alert = NSAlert()
+        alert.messageText = lang.t("direct.setCode")
+        alert.informativeText = lang.t("direct.codeHint")
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.setAccessibilityLabel(alert.messageText)
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: lang.t("direct.portApply"))
+        alert.addButton(withTitle: lang.t("direct.cancel"))
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            guard DirectNetworkConfig.isValidCode(field.stringValue) else {
+                NSSound.beep()
+                self?.editCode()
+                return
+            }
+            self?.onSetCode?(field.stringValue)
+        }
     }
 
     @objc private func switchToggled(_ sender: NSSwitch) {

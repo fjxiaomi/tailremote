@@ -532,11 +532,22 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
   new MutationObserver(syncAuthViewport).observe(connection, {
     attributes: true, attributeFilter: ['hidden'], subtree: true,
   });
-  const authCells = [...authForm.querySelectorAll('.authCode input')];
+  const shortCode = authForm.querySelector('.authCode');
+  const authCells = [...shortCode.querySelectorAll('input')];
+  const customCode = $('customCode');
+  const customConnect = $('customConnect');
   let authPending = false;
   let authComposing = false;
   let legacyToken = '';
-  const authReady = () => authForm.classList.toggle('pending', authPending);
+  const authReady = () => {
+    authForm.classList.toggle('pending', authPending);
+    customConnect.disabled = authPending || customCode.hidden || !customCode.value;
+  };
+  customCode.oninput = () => {
+    editAuth();
+    customCode.removeAttribute('aria-invalid');
+    authReady();
+  };
   const canSubmitAuth = () => !authPending && (Boolean(legacyToken) || authCells.every(cell => cell.value));
   const editAuth = () => {
     legacyToken = '';
@@ -583,17 +594,22 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
       }
     };
   });
-  const showAuth = (invalid = false) => {
+  const showAuth = (invalid = false, custom = false) => {
     showConnection(t('conn.authPlaceholder'));
     authForm.reset();
     legacyToken = '';
+    // 由主机指定输入模式，即使自定义码恰好是六位，也必须原样输入并手动提交。
+    shortCode.hidden = custom;
+    for (const cell of authCells) cell.disabled = custom;
+    customCode.hidden = customCode.disabled = customConnect.hidden = !custom;
+    customCode.setAttribute('aria-invalid', String(Boolean(invalid)));
     authForm.hidden = false;
     $('authError').textContent = '';
     $('authError').hidden = true;
     authForm.classList.toggle('invalid', Boolean(invalid));
     for (const cell of authCells) cell.setAttribute('aria-invalid', String(Boolean(invalid)));
     authReady();
-    setTimeout(() => authCells[0].focus(), 0);
+    setTimeout(() => (custom ? customCode : authCells[0]).focus(), 0);
   };
   onLanguageChange(() => {
     if (!authForm.hidden) $('connectionTitle').textContent = t('conn.authPlaceholder');
@@ -601,8 +617,9 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
   });
   authForm.onsubmit = async (event) => {
     event.preventDefault();
-    if (authPending || (!legacyToken && !authCells.every(cell => cell.value))) return;
-    const token = legacyToken || authCells.map(cell => cell.value).join('');
+    const custom = !customCode.hidden;
+    if (authPending || (custom ? !customCode.value : !canSubmitAuth())) return;
+    const token = custom ? customCode.value : legacyToken || authCells.map(cell => cell.value).join('');
     authPending = true;
     authReady();
     try {
@@ -611,8 +628,8 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
       legacyToken = '';
       showConnection(t('conn.connecting'));
       await load();
-    } catch {
-      showAuth(true);
+    } catch (error) {
+      showAuth(true, error.customCode ?? custom);
     } finally {
       authPending = false;
       authReady();
@@ -649,7 +666,7 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
       showConnection(t('conn.connecting'));
       await load();
     } catch (error) {
-      if (error.authRequired) showAuth(true);
+      if (error.authRequired) showAuth(true, error.customCode);
       else {
         unlockForm.classList.remove('invalid');
         void unlockForm.offsetWidth;

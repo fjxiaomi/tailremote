@@ -1,4 +1,5 @@
 #include "PanelState.h"
+#include "DirectNetwork.h"
 #include <cwchar>
 #include <thread>
 
@@ -6,12 +7,26 @@ namespace panel_ui {
 
 DialogState dialogs{};
 
-// --- Direct Port Popover ---
-
-void applyPortFromPopover() {
+// 本地校验通过后再异步提交，由服务端确认保存并刷新分享链接。
+void applyDirectPopover() {
     if (!dialogs.portWindow || dialogs.portApplying)
         return;
     auto txt = getText(dialogs.portEdit);
+    if (dialogs.editingCode) {
+        auto code = utf8(txt);
+        if (!tv::isValidDirectCode(code)) {
+            dialogs.portHintText = T(tv::i18n::Key::DirectInvalidCode);
+            dialogs.portHintError = true;
+            InvalidateRect(dialogs.portWindow, nullptr, FALSE);
+            return;
+        }
+        dialogs.portApplying = true;
+        DestroyWindow(dialogs.portWindow);
+        auto doc = tv::MutJsonDoc::object();
+        doc.root().set("customCode", code);
+        sendDirectAction(doc.dump());
+        return;
+    }
     wchar_t *end = nullptr;
     auto portVal = std::wcstoul(txt.c_str(), &end, 10);
     if (txt.empty() || *end != L'\0' || portVal < 1024 || portVal > 65535 || portVal == 7443 || portVal == 17581) {
@@ -98,13 +113,13 @@ void paintPortPopover(HWND w) {
         theme.d2dRT->Clear(d2dColor(theme.card));
 
         float pad = pxf(14.0f);
-        drawText(T(tv::i18n::Key::DirectPortPopoverTitle), theme.fmtSemiBold.Get(), pad, pxf(12.0f),
+        drawText(T(dialogs.editingCode ? tv::i18n::Key::DirectSetCode : tv::i18n::Key::DirectPortPopoverTitle), theme.fmtSemiBold.Get(), pad, pxf(12.0f),
                  float(cw) - pad * 2.0f, pxf(18.0f), theme.ink);
 
         // Rounded frame behind portEdit
-        fillRoundRect(pad, pxf(36.0f), pxf(122.0f), pxf(28.0f), pxf(7.0f), theme.bg, theme.line, 1.0f, 1.0f);
+        fillRoundRect(pad, pxf(36.0f), float(cw) - pxf(126.0f), pxf(28.0f), pxf(7.0f), theme.bg, theme.line, 1.0f, 1.0f);
 
-        std::wstring hint = dialogs.portHintText.empty() ? T(tv::i18n::Key::DirectPortHint) : dialogs.portHintText;
+        std::wstring hint = dialogs.portHintText.empty() ? T(dialogs.editingCode ? tv::i18n::Key::DirectCodeHint : tv::i18n::Key::DirectPortHint) : dialogs.portHintText;
         if (theme.dwFactory && theme.fmtSmall) {
             ComPtr<IDWriteTextLayout> layout;
             if (SUCCEEDED(theme.dwFactory->CreateTextLayout(hint.c_str(), UINT32(hint.size()), theme.fmtSmall.Get(),
@@ -138,8 +153,9 @@ void layoutPortControls(HWND w, int s) {
     auto mv = [&](HWND h, int x, int y, int cw, int ch) {
         if (h) MoveWindow(h, dpx(x), dpx(y), dpx(cw), dpx(ch), TRUE);
     };
-    mv(dialogs.portEdit, 21, 41, 108, 18);
-    mv(dialogs.portApplyBtn, 144, 36, 90, 28);
+    const int extra = dialogs.editingCode ? 128 : 0;
+    mv(dialogs.portEdit, 21, 41, 108 + extra, 18);
+    mv(dialogs.portApplyBtn, 144 + extra, 36, 90, 28);
     InvalidateRect(w, nullptr, TRUE);
 }
 } // namespace
@@ -148,9 +164,9 @@ LRESULT CALLBACK portProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
     switch (msg) {
     case WM_CREATE: {
         applyPopoverDwmStyle(w);
-        auto curPort = std::to_wstring(model.directPort);
+        auto curPort = dialogs.editingCode ? L"" : std::to_wstring(model.directPort);
         dialogs.portEdit = CreateWindowExW(0, L"EDIT", curPort.c_str(),
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | (dialogs.editingCode ? ES_PASSWORD : ES_NUMBER) | ES_AUTOHSCROLL,
                                            0, 0, 1, 1, w, (HMENU)(INT_PTR)PortEdit, GetModuleHandleW(nullptr), nullptr);
         dialogs.portApplyBtn = CreateWindowExW(0, L"BUTTON", T(tv::i18n::Key::DirectApplyBtn).c_str(),
                                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 1, 1, w,
@@ -188,7 +204,7 @@ LRESULT CALLBACK portProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         break;
     case WM_COMMAND:
         if (LOWORD(a) == PortApply && HIWORD(a) == BN_CLICKED) {
-            applyPortFromPopover();
+            applyDirectPopover();
             return 0;
         }
         break;
@@ -202,18 +218,19 @@ LRESULT CALLBACK portProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
     return DefWindowProcW(w, msg, a, b);
 }
 
-void openPortPopover() {
+void openDirectPopover(bool editingCode) {
     if (dialogs.portWindow) {
         DestroyWindow(dialogs.portWindow);
         return;
     }
+    dialogs.editingCode = editingCode;
     dialogs.portApplying = false;
     dialogs.portHintText.clear();
     dialogs.portHintError = false;
-    RECT pr = controlScreenRect(DirPortPill);
+    RECT pr = controlScreenRect(editingCode ? DirCodeBtn : DirPortPill);
     MONITORINFO mi{sizeof mi};
     GetMonitorInfoW(MonitorFromWindow(mainWindow, MONITOR_DEFAULTTONEAREST), &mi);
-    int w = px(248), h = px(110);
+    int w = px(editingCode ? 376 : 248), h = px(110);
     int x = std::clamp<int>(pr.left, mi.rcWork.left + 6, mi.rcWork.right - w - 6);
     int y = pr.bottom + px(6);
     if (y + h > mi.rcWork.bottom - 6)

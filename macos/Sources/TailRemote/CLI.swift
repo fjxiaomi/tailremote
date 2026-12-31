@@ -76,7 +76,8 @@ enum TailRemoteCLI {
           tailremote display add --width W --height H [--hidpi]
                                              Create a virtual display
           tailremote display remove          Remove the virtual display
-          tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener
+          tailremote direct on [--port N] [--token CODE]  Enable Direct Network (LAN / VPN) listener
+          tailremote direct set-token CODE   Set a custom Direct Network access code
           tailremote direct off              Disable Direct Network listener
           tailremote direct rotate-token     Generate a new Direct Network access token
           tailremote wake <peer|mac>         Send Wake-on-LAN packet to an offline peer or MAC
@@ -282,32 +283,45 @@ enum TailRemoteCLI {
     @inline(never)
     private static func runDirect(args: [String]) -> Int32 {
         guard let action = args.first else {
-            return failC("Usage: tailremote direct on [--port N] | off | rotate-token")
+            return failC("Usage: tailremote direct on [--port N] [--token CODE] | off | set-token CODE | rotate-token")
         }
         var setEnabled: Bool?
         var setPort: Int?
         var rotateToken = false
-        let json: String
+        var customCode: String?
         switch action {
         case "on":
             setEnabled = true
-            setPort = intFlag("--port", in: args)
-            if let p = setPort {
-                json = "{\"enabled\":true,\"port\":" + String(p) + "}"
-            } else {
-                json = "{\"enabled\":true}"
+            var i = 1
+            while i < args.count {
+                guard i + 1 < args.count else { return failC("Missing option value.") }
+                if args[i] == "--port", setPort == nil, let port = Int(args[i + 1]) {
+                    setPort = port
+                } else if args[i] == "--token", customCode == nil {
+                    customCode = args[i + 1]
+                } else { return failC("Usage: tailremote direct on [--port N] [--token CODE]") }
+                i += 2
             }
+        case "set-token":
+            guard args.count == 2 else { return failC("Usage: tailremote direct set-token CODE") }
+            customCode = args[1]
         case "off":
             setEnabled = false
-            json = "{\"enabled\":false}"
         case "rotate-token":
             rotateToken = true
-            json = "{\"rotateToken\":true}"
         default:
             return fail("Unknown direct subcommand: " + action)
         }
-
-        let result = localRequest(method: "POST", path: "/api/direct", body: Data(json.utf8), timeout: 10)
+        var fields: [String: Any] = [:]
+        if let setEnabled { fields["enabled"] = setEnabled }
+        if let setPort { fields["port"] = setPort }
+        if rotateToken { fields["rotateToken"] = true }
+        if let customCode {
+            guard DirectNetworkConfig.isValidCode(customCode) else { return failC("Invalid custom access code.") }
+            fields["customCode"] = customCode
+        }
+        guard let json = try? JSONSerialization.data(withJSONObject: fields) else { return failC("Invalid Direct Network settings.") }
+        let result = localRequest(method: "POST", path: "/api/direct", body: json, timeout: 10)
         switch result {
         case .notRunning:
             var cfg = SettingsStore.loadDirectNetwork()
@@ -318,10 +332,8 @@ enum TailRemoteCLI {
                 }
                 cfg.port = UInt16(port)
             }
-            if rotateToken || (cfg.enabled && cfg.token.isEmpty) {
-                cfg.token = DirectNetworkConfig.generateToken()
-            }
             do {
+                try cfg.updateCode(customCode, rotate: rotateToken)
                 try SettingsStore.saveDirectNetwork(cfg)
             } catch {
                 return fail(error.localizedDescription)

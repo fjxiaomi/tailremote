@@ -21,6 +21,27 @@ using namespace tv;
     } while (0)
 
 int main() {
+    // 模拟先离线设置、重启加载、再恢复随机码，检验配置中没有明文或过期的校验值。
+    {
+        DirectConfig cfg;
+        const std::string code = " 00xY-#&/授权码 ";
+        CHECK(setCustomDirectCode(cfg, code));
+        auto doc = MutJsonDoc::object();
+        writeDirectConfig(doc.root(), cfg);
+        CHECK(doc.dump().find(code) == std::string::npos);
+        const auto loaded = parseDirectConfig(JsonDoc::parse(doc.dump()).root(), false);
+        CHECK(!loaded.enabled && loaded.token.size() == 32);
+        CHECK(loaded.customCodeHash.size() == 64 && directCodeMatches(code, loaded));
+        CHECK(!directCodeMatches(loaded.token, loaded));
+        CHECK(!directCodeMatches(" 00XY-#&/授权码 ", loaded));
+        CHECK(setCustomDirectCode(cfg, code) && loaded.token != cfg.token);
+        cfg.token = generateDirectToken();
+        cfg.customCodeHash.clear();
+        writeDirectConfig(doc.root(), cfg);
+        const auto reset = parseDirectConfig(JsonDoc::parse(doc.dump()).root(), false);
+        CHECK(reset.customCodeHash.empty() && isShortDirectToken(reset.token));
+        CHECK(directCodeMatches(reset.token, reset));
+    }
     // 1. Excluded IPv4 ranges (loopback, link-local, RFC 2544 benchmark/proxy TUN 198.18.0.0/15)
     CHECK(isExcludedDirectIPv4("127.0.0.1"));
     CHECK(isExcludedDirectIPv4("169.254.1.2"));

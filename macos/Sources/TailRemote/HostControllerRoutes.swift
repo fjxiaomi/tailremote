@@ -128,7 +128,7 @@ extension HostController {
     }
 
     @inline(never)
-    func parseDirectPost(_ req: HostRequest) throws -> (enabled: Bool?, port: UInt16?, rotateToken: Bool) {
+    func parseDirectPost(_ req: HostRequest) throws -> (enabled: Bool?, port: UInt16?, rotateToken: Bool, customCode: String?) {
         guard req.local else { throw PlatformError("Local access required.", status: 403) }
         let body = try JSONObject.decode(req.body)
         let enabled = try JSONObject.optBool(body, "enabled")
@@ -140,7 +140,11 @@ extension HostController {
             }
             portValue = UInt16(p)
         }
-        return (enabled, portValue, rotateToken)
+        let customCode = try JSONObject.optString(body, "customCode")
+        if body["customCode"] != nil && (customCode == nil || rotateToken) {
+            throw PlatformError("Invalid custom access code.", status: 400)
+        }
+        return (enabled, portValue, rotateToken, customCode)
     }
 
     private struct ParsedOffer {

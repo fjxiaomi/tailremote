@@ -1,6 +1,9 @@
 import Foundation
 
 extension HostHTTPServer {
+    private var codeModeHeaders: [String: String] {
+        directConfig.customCodeHash.isEmpty ? [:] : ["X-TailRemote-Auth-Mode": "custom"]
+    }
     private static let directCookieName = "tr_direct"
     private static let authWindowSeconds: TimeInterval = 60
     private static let authMaxFailures = 5
@@ -99,7 +102,7 @@ extension HostHTTPServer {
             }
         }
         if request.path.hasPrefix("/api/"), !authenticated {
-            var extra: [String: String] = [:]
+            var extra = codeModeHeaders
             if clearStaleCookie { extra["Set-Cookie"] = makeClearDirectCookie() }
             return .error("Authentication required.", status: 401, authRequired: true, extraHeaders: extra)
         }
@@ -153,7 +156,8 @@ extension HostHTTPServer {
     }
 
     private func rateLimitedResponse(retryAfter: Int, clearCookie: Bool = false) -> HostResponse {
-        var extra = ["Retry-After": String(retryAfter)]
+        var extra = codeModeHeaders
+        extra["Retry-After"] = String(retryAfter)
         if clearCookie { extra["Set-Cookie"] = makeClearDirectCookie() }
         return .error(
             "Too many failed attempts. Try again in a minute.",
@@ -194,16 +198,16 @@ extension HostHTTPServer {
         }
         let body: Data
         do {
-            body = try await request.readBodyData(maxBytes: 4096)
+            body = try await request.readBodyData(maxBytes: 512 * 1024)
         } catch HTTPBodyError.payloadTooLarge {
             return .error("Request body too large.", status: 413, authRequired: true)
         } catch {
             return .error("Enter the passcode to connect.", status: 400, authRequired: true)
         }
-        return completeDirectAuth(body: body, peerIP: peerIP)
+        return await completeDirectAuth(body: body, peerIP: peerIP)
     }
 
-    private func completeDirectAuth(body: Data, peerIP: String) -> HostResponse {
+    private func completeDirectAuth(body: Data, peerIP: String) async -> HostResponse {
         guard directConfig.enabled else {
             return .error("Direct access has expired.", status: 401, authRequired: true)
         }
@@ -213,10 +217,20 @@ extension HostHTTPServer {
         if let retryAfter = rateLimitRetryAfter(peerIP) {
             return rateLimitedResponse(retryAfter: retryAfter)
         }
-        let candidate = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard DirectNetworkConfig.tokenMatches(candidate, expected: directConfig.token) else {
+        let snapshot = directConfig
+        let accepted: Bool
+        if snapshot.customCodeHash.isEmpty {
+            accepted = snapshot.acceptsCode(token)
+        } else {
+            // 派生期间让出服务器执行权，恢复后复查限流和凭据，避免使用已撤销的码登录。
+            accepted = await Task.detached { snapshot.acceptsCode(token) }.value
+            if let retryAfter = rateLimitRetryAfter(peerIP) {
+                return rateLimitedResponse(retryAfter: retryAfter)
+            }
+        }
+        guard accepted, directConfig.enabled, snapshot.token == directConfig.token else {
             recordAuthFailure(peerIP)
-            return .error("Incorrect passcode.", status: 401, authRequired: true)
+            return .error("Incorrect passcode.", status: 401, authRequired: true, extraHeaders: codeModeHeaders)
         }
         clearAuthFailures(peerIP)
         do {

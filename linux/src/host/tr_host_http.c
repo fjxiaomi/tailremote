@@ -1,4 +1,5 @@
 #include "tr_host_internal.h"
+#include "tr_direct_code.h"
 #include "tr_settings.h"
 #include "transfer/tr_transfer_internal.h"
 #include "tr_tailscale_proxy_peer.h"
@@ -91,13 +92,14 @@ static int auth_rate_limit_retry_after(tr_host_t *host, const char *ip) {
     return retry_after;
 }
 
+#define TR_CUSTOM_CODE_HDR "X-TailRemote-Auth-Mode: custom\r\n"
 #define TR_CLEAR_AUTH_COOKIE_HDR "Set-Cookie: tr_auth=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0\r\n"
 
-static void auth_send_rate_limited(tailhttp_conn_t *conn, int retry_after, bool clear_cookie) {
+static void auth_send_rate_limited(tailhttp_conn_t *conn, int retry_after, bool clear_cookie, bool custom) {
     if (retry_after < 1) retry_after = 1;
-    char extra[160];
-    snprintf(extra, sizeof(extra), "Retry-After: %d\r\n%s",
-             retry_after, clear_cookie ? TR_CLEAR_AUTH_COOKIE_HDR : "");
+    char extra[192];
+    snprintf(extra, sizeof(extra), "Retry-After: %d\r\n%s%s",
+             retry_after, clear_cookie ? TR_CLEAR_AUTH_COOKIE_HDR : "", custom ? TR_CUSTOM_CODE_HDR : "");
     static const char body[] =
         "{\"error\":\"Too many failed attempts. Try again in a minute.\",\"authRequired\":true}";
     tailhttp_send_json(conn, 429, body, sizeof(body) - 1, extra);
@@ -185,6 +187,22 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
     uint16_t main_port = host->http ? tailhttp_port(host->http) : host->cfg.port;
     uint16_t parsed_port = 0;
     bool port_ok = !has_port || tr_settings_parse_direct_port_jv(port_val, main_port, &parsed_port);
+    const tr_jv_t *custom = tr_jv_get(body, "customCode");
+    bool set_code = custom != NULL;
+    char cand_tok[65] = {0}, cand_hash[65] = {0};
+    if (set_code) {
+        const char *code = tr_jv_str(custom, NULL);
+        if (want_rotate || !tr_direct_code_valid(code) || strlen(code) != custom->u.str.len) {
+            tr_json_free(body);
+            tailhttp_send_error(conn, 400, "Invalid custom access code.", NULL, false);
+            return;
+        }
+        if (!tr_direct_code_create(code, cand_tok, cand_hash)) {
+            tr_json_free(body);
+            tailhttp_send_error(conn, 500, "Could not set the access code.", NULL, false);
+            return;
+        }
+    }
     tr_json_free(body);
 
     if (!port_ok) {
@@ -200,8 +218,10 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
     bool direct_mode = host->cfg.direct_mode;
     bool was_enabled = (host->direct_http != NULL);
     uint16_t prev_port = host->direct_port ? host->direct_port : TR_DIRECT_DEFAULT_PORT;
-    char cand_tok[65];
-    snprintf(cand_tok, sizeof(cand_tok), "%s", host->direct_token);
+    if (!set_code && !want_rotate) {
+        memcpy(cand_tok, host->direct_token, sizeof(cand_tok));
+        memcpy(cand_hash, host->custom_code_hash, sizeof(cand_hash));
+    }
     pthread_mutex_unlock(&host->mu);
 
     if (want_rotate) {
@@ -240,6 +260,7 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
         ds.enabled = next_enabled;
         ds.port = target_port;
         snprintf(ds.token, sizeof(ds.token), "%s", cand_tok);
+        memcpy(ds.custom_code_hash, cand_hash, sizeof(ds.custom_code_hash));
         if (!tr_settings_save_direct(&ds)) {
             if (new_srv) {
                 tailhttp_stop(new_srv);
@@ -258,6 +279,7 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
 
     pthread_mutex_lock(&host->mu);
     snprintf(host->direct_token, sizeof(host->direct_token), "%s", cand_tok);
+    memcpy(host->custom_code_hash, cand_hash, sizeof(host->custom_code_hash));
     if (!direct_mode) {
         if (new_srv) {
             to_stop = host->direct_http;
@@ -270,7 +292,7 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
         host->direct_want_enabled = next_enabled;
         host->direct_error[0] = '\0';
     }
-    if (want_rotate || port_changed || (has_enabled && !want_enabled)) {
+    if (set_code || want_rotate || port_changed || (has_enabled && !want_enabled)) {
         auth_clear_all_failures_locked(host);
         host->direct_auth_gen++;
         for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
@@ -313,6 +335,7 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
     tr_jb_kv_bool(&jb, "enabled", enabled);
     tr_jb_kv_uint(&jb, "port", port);
     tr_jb_kv_str(&jb, "token", cand_tok);
+    tr_jb_kv_bool(&jb, "customCode", cand_hash[0] != 0);
     tr_jb_obj_end(&jb);
     size_t jlen = 0;
     char *json = tr_jb_take(&jb, &jlen);
@@ -384,13 +407,16 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     bool direct_cookie_auth = false;
     bool clear_stale_cookie = false;
     if (is_direct_req) {
+        pthread_mutex_lock(&host->mu);
+        bool custom = host->custom_code_hash[0] != 0;
+        pthread_mutex_unlock(&host->mu);
         if (strcmp(req->method, "GET") == 0 &&
             (strncmp(req->path, "/T/", 3) == 0 || strncmp(req->path, "/t/", 3) == 0)) {
             const char *ptok = req->path + 3;
             if (ptok[0] && strchr(ptok, '/') == NULL) {
                 int retry_after = auth_rate_limit_retry_after(host, req->peer_ip);
                 if (retry_after > 0) {
-                    auth_send_rate_limited(conn, retry_after, false);
+                    auth_send_rate_limited(conn, retry_after, false, custom);
                     return;
                 }
                 char cur_tok[65] = {0};
@@ -422,7 +448,7 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
             tailhttp_query_param(req, "token", qtok, sizeof(qtok)) && qtok[0]) {
             int retry_after = auth_rate_limit_retry_after(host, req->peer_ip);
             if (retry_after > 0) {
-                auth_send_rate_limited(conn, retry_after, false);
+                auth_send_rate_limited(conn, retry_after, false, custom);
                 return;
             }
             char cur_tok[65] = {0};
@@ -446,20 +472,26 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/auth") == 0) {
             int retry_after = auth_rate_limit_retry_after(host, req->peer_ip);
             if (retry_after > 0) {
-                auth_send_rate_limited(conn, retry_after, false);
+                auth_send_rate_limited(conn, retry_after, false, custom);
                 return;
             }
             tr_jv_t *body = tr_json_parse(req->body ? req->body : "", req->body_len);
-            const char *tok = tr_jv_str(tr_jv_get(body, "token"), "");
-            char cur_tok[65] = {0};
+            const tr_jv_t *value = tr_jv_get(body, "token");
+            const char *tok = tr_jv_str(value, NULL);
+            char cur_tok[65], hash[65];
             pthread_mutex_lock(&host->mu);
-            snprintf(cur_tok, sizeof(cur_tok), "%s", host->direct_token);
+            memcpy(cur_tok, host->direct_token, sizeof(cur_tok));
+            memcpy(hash, host->custom_code_hash, sizeof(hash));
             pthread_mutex_unlock(&host->mu);
-            bool valid = tr_host_direct_token_matches(tok, cur_tok);
+            /* 在锁外校验整个输入，拒绝含嵌入空字符的截断值。 */
+            bool valid = tok && strlen(tok) == value->u.str.len &&
+                         (hash[0] ? tr_direct_code_matches(tok, cur_tok, hash)
+                                  : tr_host_direct_token_matches(tok, cur_tok));
             tr_json_free(body);
             if (!valid) {
                 auth_record_failure(host, req->peer_ip);
-                tailhttp_send_error(conn, 401, "Invalid access token.", NULL, true);
+                static const char denied[] = "{\"error\":\"Invalid access token.\",\"authRequired\":true}";
+                tailhttp_send_json(conn, 401, denied, sizeof(denied) - 1, hash[0] ? TR_CUSTOM_CODE_HDR : NULL);
                 return;
             }
             auth_clear_failures(host, req->peer_ip);
@@ -475,7 +507,7 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         if (tailhttp_cookie(req, "tr_auth", cookie_val, sizeof(cookie_val))) {
             int retry_after = auth_rate_limit_retry_after(host, req->peer_ip);
             if (retry_after > 0) {
-                auth_send_rate_limited(conn, retry_after, false);
+                auth_send_rate_limited(conn, retry_after, false, custom);
                 return;
             }
             char cur_tok[65] = {0};
@@ -491,7 +523,7 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
                 auth_record_failure(host, req->peer_ip);
                 retry_after = auth_rate_limit_retry_after(host, req->peer_ip);
                 if (retry_after > 0) {
-                    auth_send_rate_limited(conn, retry_after, true);
+                    auth_send_rate_limited(conn, retry_after, true, custom);
                     return;
                 }
                 clear_stale_cookie = true;
@@ -499,12 +531,10 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         }
 
         if (strncmp(req->path, "/api/", 5) == 0 && !direct_cookie_auth) {
-            if (clear_stale_cookie) {
-                static const char unauth[] = "{\"error\":\"Authentication required.\",\"authRequired\":true}";
-                tailhttp_send_json(conn, 401, unauth, sizeof(unauth) - 1, TR_CLEAR_AUTH_COOKIE_HDR);
-            } else {
-                tailhttp_send_error(conn, 401, "Authentication required.", NULL, true);
-            }
+            static const char unauth[] = "{\"error\":\"Authentication required.\",\"authRequired\":true}";
+            const char *headers = custom ? (clear_stale_cookie ? TR_CUSTOM_CODE_HDR TR_CLEAR_AUTH_COOKIE_HDR : TR_CUSTOM_CODE_HDR)
+                                         : (clear_stale_cookie ? TR_CLEAR_AUTH_COOKIE_HDR : NULL);
+            tailhttp_send_json(conn, 401, unauth, sizeof(unauth) - 1, headers);
             return;
         }
     }

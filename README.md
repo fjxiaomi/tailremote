@@ -76,6 +76,20 @@ Or, if you prefer the traditional way:
 2. **Enable HTTPS Certificates** in your [Tailscale Admin Console](https://login.tailscale.com/admin/dns) - or switch TailRemote to **LAN / VPN** mode for local networks, Headscale, NetBird, ZeroTier, or custom WireGuard.
 3. **Connect** by opening `https://<your-machine>.ts.net:7443` in any browser or scanning the QR code in TailRemote - no TailRemote viewer app needed (in Tailscale mode, your viewing device needs tailnet access; in LAN / VPN mode, open directly).
 
+### LAN / VPN access codes
+
+TailRemote generates a six-character code by default. To set your own, open **LAN / VPN** and select **Set access code** on Windows or the key button on macOS. On Linux, Windows, and macOS you can also use the local CLI. Command arguments may be visible in shell history and process listings.
+
+```sh
+tailremote direct set-token "your custom code"
+tailremote direct on --port 7444 --token "your custom code"
+tailremote direct rotate-token
+```
+
+`set-token` leaves the listener on or off as it was. `on --token` sets the code and enables the listener together. `rotate-token` restores a new random code. Settings survive restarts. Changing the code invalidates old links and browser sessions and disconnects active Direct viewers.
+
+Open the host address without a token (for example `http://192.168.1.42:7444/`), enter the full custom code, and select **Connect**. Custom codes accept nonblank single-line text, including Unicode and punctuation. Case and spaces matter. The QR code and copied link still grant one-click access using a separate random token. Share them only with trusted viewers.
+
 > **Restrictive Tailscale grants / firewalls:** the web UI uses `tcp:7443`, while WebRTC media uses ephemeral peer-to-peer UDP (`udp:*`). Allow both from viewer to host so ICE does not stall at `checking`.
 
 <br />
