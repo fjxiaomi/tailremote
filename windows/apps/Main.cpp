@@ -1,4 +1,4 @@
-#include "AppServer.h"
+#include "ShareWorker.h"
 #include "Launcher.h"
 #include <ws2tcpip.h>
 #include <roapi.h>
@@ -110,6 +110,12 @@ int serve(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // 内部工作入口只接受本轮面板继承的匿名映射，命令行不携带任何授权信息。
+    if (argc == 3 && std::string_view(argv[1]) == "--share-worker") {
+        UINT_PTR mapping = 0;
+        if (!number(argv[2], mapping)) return 2;
+        return tv::apps::ShareWorker::run(reinterpret_cast<HANDLE>(mapping));
+    }
     if (argc == 1) {
         // 双击时只释放系统为当前进程单独创建的控制台，不隐藏用户已有的终端。
         DWORD process = 0;

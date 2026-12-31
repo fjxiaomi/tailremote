@@ -11,8 +11,9 @@ import ssl
 import subprocess
 import sys
 import time
+import tempfile
 
-from app_sharing_smoke import lines, stop, wait_for
+from app_sharing_smoke import CDPClient, find_chrome, launch_chrome, lines, stop, wait_for
 
 user = c.windll.user32
 user.GetDlgItem.argtypes = [w.HWND, c.c_int]
@@ -27,7 +28,39 @@ user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
 WINDOWS, REFRESH, ALIAS, CODE, ADD, SHARES, REMOVE, ADDRESS, PORT, TOGGLE, LINK, COPY, NOTICE, PIN, OPEN_ADMIN = range(1001, 1016)
 
 
-def launch_test(build, exe):
+def hold_game_key(stack, link, pin, code, event):
+    """在回环地址打开真实 WebRTC 会话，保持画面和按键，不能先让浏览器主动断开。"""
+    profile = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
+    fingerprint = pin.replace('-', '+').replace('_', '/') + '='
+    chrome, endpoint = launch_chrome(find_chrome(), profile,
+        extra_flags=['--ignore-certificate-errors-spki-list=' + fingerprint])
+    stack.callback(stop, chrome)
+    cdp = CDPClient(endpoint)
+    stack.callback(cdp.close)
+    target = cdp.call('Target.createTarget', {'url': 'about:blank'})['targetId']
+    session = cdp.call('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+    cdp.call('Page.navigate', {'url': link}, session)
+    def js(expr):
+        return cdp.evaluate(expr, session, user_gesture=True)
+    wait_for(lambda: js('document.readyState === "complete" && !!document.querySelector("#join")'))
+    js(f'document.querySelector("#code").value={json.dumps(code)};document.querySelector("#join").click()')
+    def connected():
+        hidden, status = js('[document.querySelector("#stage").hidden,document.querySelector("#status").textContent]')
+        if hidden and not status.startswith('正在'):
+            raise AssertionError(status)
+        return not hidden
+    wait_for(connected, 25)
+    x, y = js('''(() => {const r=document.querySelector('video').getBoundingClientRect();
+                   return [r.left+r.width/2, r.top+r.height/2]})()''')
+    for kind, buttons in [('mousePressed', 1), ('mouseReleased', 0)]:
+        cdp.call('Input.dispatchMouseEvent', {'type': kind, 'x': x, 'y': y, 'button': 'left',
+                                             'buttons': buttons, 'clickCount': 1}, session)
+    event('render-click ')
+    js("document.querySelector('video').dispatchEvent(new KeyboardEvent('keydown',{code:'KeyD',key:'d'}))")
+    event('render-down')
+
+
+def launch_test(build, exe, live=False, stalled=False):
     with contextlib.ExitStack() as stack:
         fixture = subprocess.Popen([build / 'app-share-fixture.exe', '--workbench'], stdout=subprocess.PIPE,
                                    creationflags=subprocess.CREATE_NO_WINDOW)
@@ -188,16 +221,43 @@ def launch_test(build, exe):
                                  {'Content-Type':'application/json'})
                     assert conn.getresponse().status in ((400, 423) if i == j else (403,))
         print('PASS: 占用端口提示、重试、独立链接和授权码')
+        if live:
+            hold_game_key(stack, base + 'game', read(PIN), codes[1], event)
+        # 模拟浏览器预连接及尚未完成握手的连接，检查停止不会等待客户端超时。
+        for pending in (b'', b'\x16'):
+            conn = stack.enter_context(socket.create_connection(('127.0.0.1', port), timeout=3))
+            if pending:
+                conn.sendall(pending)
+        time.sleep(.1)
+        started = time.monotonic()
         press(TOGGLE)
-        wait_for(lambda: user.IsWindowEnabled(control(REMOVE)))
+        wait_for(lambda: user.IsWindowEnabled(control(REMOVE)), 5)
+        assert ('停止超时' in read(NOTICE)) == stalled, read(NOTICE)
+        if live:
+            event('render-up')
+        print(f'PASS: 保留连接时停止共享耗时 {time.monotonic()-started:.2f} 秒', flush=True)
         assert not read(LINK) and not read(PIN)
         check_state(True, False)
         press(REMOVE)
         assert send(SHARES, 0x018B) == 1
         press(TOGGLE)
         wait_for(lambda: read(LINK) == base + 'game')
-        user.SendMessageW(dialog, 0x0010, 0, 0)
-        assert host.wait(timeout=8) == 0
+        if live:
+            hold_game_key(stack, base + 'game', read(PIN), codes[1], event)
+        # 复现点击停止后马上关窗，期间重复的关闭消息不应延后退出。
+        started = time.monotonic()
+        press(TOGGLE)
+        for _ in range(3):
+            if stalled:
+                time.sleep(.7)
+            user.PostMessageW(dialog, 0x0010, 0, 0)
+        assert host.wait(timeout=5) == 0
+        assert fixture.poll() is None and user.IsWindow(layer), '不能连带关闭被共享程序'
+        if stalled:
+            assert 2.4 <= time.monotonic() - started < 4.5
+        if live:
+            event('render-up')
+        print(f'PASS: 停止后立即关闭耗时 {time.monotonic()-started:.2f} 秒', flush=True)
         with socket.socket() as probe:
             probe.settimeout(1)
             assert probe.connect_ex(('127.0.0.1', port)) != 0
@@ -206,4 +266,5 @@ def launch_test(build, exe):
 
 if __name__ == '__main__':
     folder = Path(sys.argv[1]).resolve()
-    launch_test(folder, Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else folder / 'TailRemote.Apps.exe')
+    exe = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 and not sys.argv[2].startswith('--') else folder / 'TailRemote.Apps.exe'
+    launch_test(folder, exe, '--live' in sys.argv, '--stalled' in sys.argv)

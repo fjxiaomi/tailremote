@@ -16,15 +16,19 @@ public:
     HWND window() const { return target_->handle(); }
     HWND gameLayer() const { return target_->gameLayer(); }
     bool valid() const { return target_->valid(); }
-    // 仅在 HTTP 监听与全部请求线程退出后调用，停止媒体但保留本机选择及授权码校验值。
+    // 先撤销控制并释放按键，全部 HTTP 请求退出后再回收会话对象。
+    void beginStop();
     void stop();
     // 仅启动监听前在本机设置，不保留明文。
     bool setCode(std::string_view code);
-    void connect(Rtc& rtc, const std::string& ip, const http::Request& request, http::Response& response);
+    void connect(Rtc& rtc, const std::string& ip, const http::Request& request, http::Response& response,
+                 const std::atomic_bool& stopping);
     void disconnect(const http::Request& request, http::Response& response);
     // 回收超时会话；返回 false 意味着本地授权的窗口实例已经消失。
     bool sweep();
 private:
+    friend class ShareWorker;
+    friend class AppServer;
     bool selectDisplay(Display& out) const;
     const std::string id_;
     const std::shared_ptr<WindowTarget> target_;
@@ -38,11 +42,11 @@ private:
     std::unique_ptr<Session> session_;
 };
 
-// 每轮监听独占一个状态对象；界面只有在 ready 后才读指纹，错误信息在工作线程退出后读取。
+// 每轮监听独占一块匿名共享内存。面板在 ready 发布后读取指纹，进程退出后读取错误。
 struct ServerStatus {
     std::atomic_bool ready{false};
-    std::string fingerprint;
-    std::string error;
+    char fingerprint[96]{};
+    char error[320]{};
 };
 
 // 专用 HTTPS 端口不注册任何桌面、文件、剪贴板或管理接口。
@@ -56,6 +60,8 @@ public:
     void remove(size_t i) { if (i < shares_.size()) shares_.erase(shares_.begin() + i); }
     int run(const std::string& ip, int port, const std::atomic_bool& stop, ServerStatus* status = nullptr);
 private:
+    friend class ShareWorker;
+    bool insert(std::unique_ptr<Share> share);
     Share* find(const std::string& id) const;
     Rtc rtc_;
     std::vector<std::unique_ptr<Share>> shares_;

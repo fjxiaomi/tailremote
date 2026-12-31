@@ -198,14 +198,16 @@ target_link_libraries(TailRemote PRIVATE host comctl32 d2d1 dwrite uiautomationc
 # 将专用页面及现有二进制发送器一同打包，应用共享端无需启动全桌面服务。
 set(app_resources "${CMAKE_CURRENT_BINARY_DIR}/AppViewer.rc")
 configure_file(apps/Viewer.rc.in "${app_resources}" @ONLY NEWLINE_STYLE CRLF)
-add_executable(TailRemote.Apps apps/Main.cpp apps/AppServer.cpp apps/Launcher.cpp apps/LauncherView.cpp apps/Launcher.rc
-  "${app_resources}" Packaging/Icon.rc panel/app.manifest)
+set(app_host_sources apps/AppServer.cpp apps/ShareWorker.cpp apps/Launcher.cpp apps/LauncherView.cpp
+  apps/Launcher.rc "${app_resources}" Packaging/Icon.rc panel/app.manifest)
+add_executable(TailRemote.Apps apps/Main.cpp ${app_host_sources})
 # 在链接阶段移除桌面输入和安全序列能力，而不只是依靠运行时分支拦截。
 add_library(app_controls OBJECT host/rtc/Session.cpp host/rtc/Input.cpp host/input/Stylus.cpp)
 target_compile_definitions(app_controls PRIVATE TAILREMOTE_WINDOW_ONLY=1)
 target_include_directories(app_controls PRIVATE ../shared)
 target_link_libraries(app_controls PRIVATE rtc)
-target_link_libraries(TailRemote.Apps PRIVATE app_controls host comctl32 d2d1 dwrite dwmapi)
+set(app_host_libs app_controls host comctl32 d2d1 dwrite dwmapi)
+target_link_libraries(TailRemote.Apps PRIVATE ${app_host_libs})
 tv_add_version_rc(TailRemote.Apps "TailRemote Apps" "TailRemote.Apps" "TailRemote.Apps.exe")
 
 add_executable(tailremote-cli host/cli/CliMain.c)
@@ -306,8 +308,14 @@ if(TAILREMOTE_BUILD_TESTS)
   add_test(NAME test_app_launcher COMMAND ${Python3_EXECUTABLE} -B -X utf8
     "${CMAKE_CURRENT_SOURCE_DIR}/../tests/windows/app_launcher_smoke.py"
     $<TARGET_FILE_DIR:TailRemote.Apps>)
-  # 两项集成测试使用同一用户的本地 TLS 身份，首次启动时不要并发生成密钥。
-  set_tests_properties(test_app_auth test_app_launcher PROPERTIES TIMEOUT 60 RESOURCE_LOCK apps_identity)
+  add_executable(app-stop-fixture tests/app_stop_fixture.cpp ${app_host_sources})
+  target_link_libraries(app-stop-fixture PRIVATE ${app_host_libs})
+  add_dependencies(app-stop-fixture app-share-fixture)
+  add_test(NAME test_app_stop_timeout COMMAND ${Python3_EXECUTABLE} -B -X utf8
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tests/windows/app_launcher_smoke.py"
+    $<TARGET_FILE_DIR:app-stop-fixture> $<TARGET_FILE:app-stop-fixture> --stalled)
+  # 集成测试使用同一用户的本地 TLS 身份，首次启动时不要并发生成密钥。
+  set_tests_properties(test_app_auth test_app_launcher test_app_stop_timeout PROPERTIES TIMEOUT 60 RESOURCE_LOCK apps_identity)
   if(MSVC)
     add_test(NAME test_app_binary COMMAND ${Python3_EXECUTABLE}
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_app_binary.py" "${CMAKE_LINKER}" $<TARGET_FILE:TailRemote.Apps>)

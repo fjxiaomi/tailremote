@@ -130,6 +130,14 @@ int wmain(int argc, wchar_t** argv) {
         CHECK(full.target && full.target->gameLayer() == HWND(layer) && full.target->gameInput() == HWND(canvas));
         CHECK(!b.target->gameLayer() && !b.target->contains(HWND(canvas)));
         CHECK(full.target->contains(HWND(canvas)) && !full.target->contains(HWND(layer)));
+        // 本轮工作进程只能借用原始三个标记，退出不能移除面板的授权，也不可接受篡改的标记。
+        auto binding = full.target->binding();
+        auto borrowed = WindowTarget::borrow(binding);
+        CHECK(borrowed && borrowed->valid() && borrowed->contains(HWND(canvas)));
+        borrowed.reset();
+        CHECK(full.target->valid());
+        binding.game.marker[22] = L'!';
+        CHECK(!WindowTarget::borrow(binding) && full.target->valid());
         // 普通授权仍只命中工作台。组合授权在合成前不能把点击发给游戏或下方的工作台。
         Control::firstFrame(gameSession);
         click(gameSession, 1);
@@ -158,6 +166,7 @@ int wmain(int argc, wchar_t** argv) {
         CHECK(PostMessageW(HWND(canvas), WM_CLOSE, 0, 0));
         for (int i = 0; i < 100 && full.target->valid(); ++i) Sleep(10);
         CHECK(!full.target->valid() && b.target->valid() && a.target->valid());
+        CHECK(!WindowTarget::borrow(full.target->binding()));
         CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0) && PostMessageW(b.window, WM_CLOSE, 0, 0));
         CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
         return 0;

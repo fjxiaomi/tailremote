@@ -79,6 +79,19 @@ bool WindowTarget::inputGameArea(RECT& screen) const {
     return paintedArea_ && EqualRect(&*paintedArea_, &relative);
 }
 
+std::shared_ptr<WindowTarget> WindowTarget::borrow(const Binding& source) {
+    auto root = pin(source.main.window, nullptr, nullptr, &source.main);
+    if (!root || (!source.layer.window && !source.game.window)) return root;
+    // 启动工作进程时复查整组窗口；切换游戏或改变父子关系后，不能把授权移给新目标。
+    if (!classIs(source.layer.window, L"Static") || !classIs(source.game.window, L"SDL_app") ||
+        !relatedProcesses(root->pid_, source.layer.pid, source.game.pid)) return {};
+    root->layer_ = pin(source.layer.window, nullptr, nullptr, &source.layer);
+    root->game_ = pin(source.game.window, source.layer.window, nullptr, &source.game);
+    RECT frame{}, area{};
+    if (!root->layer_ || !root->game_ || !root->gameFrame(frame, area)) return {};
+    return root;
+}
+
 std::shared_ptr<WindowTarget> WindowTarget::withHostedGame() const {
     struct Search {
         DWORD root;

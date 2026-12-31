@@ -1,4 +1,4 @@
-#include "AppServer.h"
+#include "ShareWorker.h"
 #include "Launcher.h"
 #include "LauncherView.h"
 #include "ProtectedFs.h"
@@ -6,7 +6,6 @@
 #include <commctrl.h>
 #include <roapi.h>
 #include <algorithm>
-#include <thread>
 
 namespace tv::apps {
 namespace {
@@ -23,7 +22,7 @@ struct Candidate {
     DWORD pid;
 };
 
-// 界面线程独占窗口列表和配置；工作线程运行期间只读共享项，停止并回收后才能编辑。
+// 面板持有窗口授权，工作进程只借用一轮。保持面板响应，直到工作进程退出或达到停止期限。
 class Launcher {
     HWND dialog_ = nullptr;
     AppServer server_;
@@ -34,9 +33,7 @@ class Launcher {
     WindowTarget::BindError bindError_ = WindowTarget::BindError::None;
     std::vector<std::string> addresses_;
     std::wstring baseUrl_;
-    std::thread worker_;
-    ServerStatus status_;
-    std::atomic_bool stop_{false}, finished_{false};
+    std::unique_ptr<ShareWorker> worker_;
     bool running_ = false, closing_ = false;
 
     HWND control(int id) const { return GetDlgItem(dialog_, id); }
@@ -60,7 +57,7 @@ class Launcher {
     }
 
     void updateSelectionControls() {
-        const bool idle = !worker_.joinable();
+        const bool idle = !worker_;
         const bool admin = idle && bindError_ == WindowTarget::BindError::NeedsAdministrator;
         const bool editable = idle && bindError_ == WindowTarget::BindError::None;
         for (int id : {IDC_ALIAS, IDC_CODE, IDC_ADD}) EnableWindow(control(id), editable);
@@ -113,14 +110,14 @@ class Launcher {
         const int row = selected();
         const bool valid = row >= 0 && size_t(row) < server_.size();
         std::wstring url;
-        if (valid && running_ && !stop_ && server_.item(row).valid())
+        if (valid && worker_ && running_ && !worker_->stopping() && server_.item(row).valid())
             url = baseUrl_ + wide(server_.item(row).id());
         SetDlgItemTextW(dialog_, IDC_LINK, url.c_str());
         EnableWindow(control(IDC_COPYLINK), !url.empty());
-        EnableWindow(control(IDC_REMOVE), valid && !worker_.joinable());
-        EnableWindow(control(IDC_TOGGLE), worker_.joinable() ? running_ && !stop_ : server_.size() > 0);
+        EnableWindow(control(IDC_REMOVE), valid && !worker_);
+        EnableWindow(control(IDC_TOGGLE), worker_ ? running_ && !worker_->stopping() : server_.size() > 0);
         using Phase = LauncherView::Phase;
-        view_.update(server_.size(), !worker_.joinable() ? Phase::Idle : stop_ ? Phase::Stopping :
+        view_.update(server_.size(), !worker_ ? Phase::Idle : worker_->stopping() ? Phase::Stopping :
                      running_ ? Phase::Live : Phase::Starting);
     }
 
@@ -158,7 +155,7 @@ class Launcher {
 
     // 仅响应本机面板的明确点击。另开空白实例，用户重新选择并授权，不传入目标、授权码或监听参数。
     void openAdminPanel() {
-        if (bindError_ != WindowTarget::BindError::NeedsAdministrator || worker_.joinable() ||
+        if (bindError_ != WindowTarget::BindError::NeedsAdministrator || worker_ ||
             fs::isCurrentProcessElevated()) return;
         const int answer = MessageBoxW(dialog_,
             L"建议优先以普通权限运行目标应用。若确需共享管理员窗口，请仅授权给可信人员。\n\n"
@@ -250,40 +247,40 @@ class Launcher {
         if (index >= addresses_.size() || !server_.size()) return notice(L"请选择监听地址并添加应用。", true);
         const auto ip = addresses_[index];
         baseUrl_ = L"https://" + wide(ip) + L":" + std::to_wstring(port) + L"/app/";
-        stop_ = false;
-        finished_ = false;
-        status_.ready = false;
-        status_.error.clear();
-        status_.fingerprint.clear();
-        if (!SetTimer(dialog_, 1, 120, nullptr)) return notice(L"无法启动状态监视，请重新打开程序。", true);
+        if (!SetTimer(dialog_, 1, 100, nullptr)) return notice(L"无法启动状态监视，请重新打开程序。", true);
         notice(L"正在启动共享…");
         SetDlgItemTextW(dialog_, IDC_CODE, L"");
-        worker_ = std::thread([this, ip, port] {
-            HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
-            if (FAILED(hr)) status_.error = "无法初始化 Windows 运行环境。";
-            else {
-                server_.run(ip, int(port), stop_, &status_);
-                RoUninitialize();
-            }
-            finished_ = true;
-        });
+        worker_ = ShareWorker::start(server_, ip, int(port));
+        if (!worker_) {
+            KillTimer(dialog_, 1);
+            return notice(L"无法启动独立共享进程，请检查系统权限。", true);
+        }
         setEditing(false);
     }
 
-    // 工作线程绝不直接操作控件。等待网络和媒体退出后再恢复编辑或关闭窗口。
+    // 停止与关窗共用同一倒计时。关闭优先于返回编辑状态，不能在消息循环同步等待网络或采集。
+    void stop(bool close) {
+        closing_ |= close;
+        worker_->stop();
+        updateLink();
+        notice(closing_ ? L"正在断开连接并关闭，通常不超过 3 秒…" : L"正在停止共享，可直接关闭面板…");
+    }
+
     void poll() {
-        if (!worker_.joinable()) return;
-        if (finished_) {
+        if (!worker_) return;
+        std::string error;
+        if (worker_->finished(error)) {
             KillTimer(dialog_, 1);
-            worker_.join();
+            const bool stopped = worker_->stopping();
+            worker_.reset();
             if (closing_) { EndDialog(dialog_, 0); return; }
             running_ = false;
             for (size_t i = server_.size(); i > 0; --i) if (!server_.item(i-1).valid()) remove(i-1);
             setEditing(true);
-            notice(!status_.error.empty() ? wide(status_.error).c_str() : stop_ ? L"共享已停止。" : L"共享窗口已关闭，请刷新后重新添加。", !status_.error.empty());
-        } else if (status_.ready.load(std::memory_order_acquire) && !stop_ && !running_) {
+            notice(!error.empty() ? wide(error).c_str() : stopped ? L"共享已停止。" : L"共享窗口已关闭，请刷新后重新添加。", !error.empty());
+        } else if (!worker_->stopping() && !running_ && worker_->fingerprint()) {
             running_ = true;
-            SetDlgItemTextW(dialog_, IDC_FINGERPRINT, wide(status_.fingerprint).c_str());
+            SetDlgItemTextW(dialog_, IDC_FINGERPRINT, wide(worker_->fingerprint()).c_str());
             updateLink();
             notice(L"共享中。选择列表中的窗口即可复制对应链接；请单独告知对方授权码。");
         } else if (running_ && IsWindowEnabled(control(IDC_COPYLINK)) && selected() >= 0 && !server_.item(selected()).valid()) {
@@ -314,13 +311,13 @@ class Launcher {
         }
         if (msg == WM_TIMER && w == 1) { poll(); return TRUE; }
         if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(w) == IDCANCEL)) {
-            if (!worker_.joinable()) EndDialog(dialog_, 0);
-            else { closing_ = true; stop_ = true; updateLink(); notice(L"正在断开连接…"); }
+            if (!worker_) EndDialog(dialog_, 0);
+            else stop(true);
             return TRUE;
         }
         if (msg != WM_COMMAND) return FALSE;
         const int id = LOWORD(w);
-        if (id == IDC_WINDOWS && HIWORD(w) == CBN_SELCHANGE && !worker_.joinable()) {
+        if (id == IDC_WINDOWS && HIWORD(w) == CBN_SELCHANGE && !worker_) {
             chooseWindow();
             return TRUE;
         }
@@ -330,11 +327,9 @@ class Launcher {
             SendMessageW(control(IDC_LINK), EM_SETSEL, 0, -1);
             SendMessageW(control(IDC_LINK), WM_COPY, 0, 0);
             notice(L"已复制访问链接，不包含授权码。");
-        } else if (id == IDC_TOGGLE && worker_.joinable()) {
-            stop_ = true;
-            updateLink();
-            notice(L"正在停止共享…");
-        } else if (!worker_.joinable()) {
+        } else if (id == IDC_TOGGLE && worker_) {
+            stop(false);
+        } else if (!worker_) {
             if (id == IDC_RESCAN) refresh();
             else if (id == IDC_OPEN_ADMIN && HWND(l) == control(IDC_OPEN_ADMIN)) openAdminPanel();
             else if (id == IDC_ADD) add();
@@ -356,7 +351,7 @@ class Launcher {
 public:
     int show() {
         INT_PTR rc = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_SHARE), nullptr, proc, LPARAM(this));
-        if (worker_.joinable()) { stop_ = true; worker_.join(); }
+        worker_.reset();
         if (rc != -1) return int(rc);
         MessageBoxW(nullptr, L"无法创建应用共享面板，请确认使用的是完整的 Windows 版本。", L"TailRemote Apps", MB_ICONERROR);
         return 2;

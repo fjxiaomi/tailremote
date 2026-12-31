@@ -52,6 +52,8 @@ public:
     Session(Rtc&, Display, int fps, int maxBitrate, bool showCursor = false,
             Input::InputSink inputSink = nullptr, void* inputSinkCtx = nullptr);
     ~Session();
+    // 立即停止接受输入和发送新画面，补发按键释放。无需先等待编码器或网络线程退出。
+    void closeSession();
     bool valid() const { return transport_ != nullptr; }
 
     bool updateStream(std::optional<int> fps, std::optional<int> maxBitrate,
@@ -86,7 +88,6 @@ private:
     static void onDataChannelOpenCb(void* ud, const char* label);
     static void onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len);
 
-    void closeSession();
     void configureStream(int fps, int maxBitrate, bool dataSaver, std::optional<PixelSize> pixels = std::nullopt);
     void updateLimitLocked(PixelSize pixels);
     void startVideoLocked(VideoCodec codec, H264Profile h264Profile, CaptureFitPolicy fitPolicy, bool hdr = false);

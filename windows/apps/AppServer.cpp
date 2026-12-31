@@ -70,7 +70,8 @@ bool Share::selectDisplay(Display& out) const {
     }
 }
 
-void Share::connect(Rtc& rtc, const std::string& ip, const http::Request& req, http::Response& res) {
+void Share::connect(Rtc& rtc, const std::string& ip, const http::Request& req, http::Response& res,
+                    const std::atomic_bool& stopping) {
     // HTTP 工作线程没有默认的 COM 单元；在创建和销毁本次协商使用的对象期间保持初始化。
     struct Apartment {
         HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -93,6 +94,7 @@ void Share::connect(Rtc& rtc, const std::string& ip, const http::Request& req, h
     SecureZeroMemory(candidate.data(), candidate.size());
     if (!valid) { res.status = 403; return; }
     attempts_ = 0;
+    if (stopping) { res.status = 503; return; }
     if (session_ && !session_->expired()) { res.status = 409; return; }
     session_.reset();
     lease_.clear();
@@ -117,7 +119,7 @@ void Share::connect(Rtc& rtc, const std::string& ip, const http::Request& req, h
         res.status = 400; return;
     }
     lease_ = settings::generateLocalKey();
-    if (lease_.empty() || !target_->valid()) { res.status = 503; return; }
+    if (stopping || lease_.empty() || !target_->valid()) { res.status = 503; return; }
     auto result = MutJsonDoc::object();
     // 带独立渲染层的模拟器通常消费按下和释放，而不是编辑框的字符消息。
     result.root().set("sdp", answer).set("lease", lease_).set("gameKeys", embedded)
@@ -135,6 +137,12 @@ void Share::disconnect(const http::Request& req, http::Response& res) {
     session_.reset();
     lease_.clear();
     res.status = 204;
+}
+
+void Share::beginStop() {
+    // 正在协商的请求会检查停止标记；不能为它阻塞其他应用的远程按键释放。
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (lock && session_) session_->closeSession();
 }
 
 void Share::stop() {
@@ -170,6 +178,13 @@ Share* AppServer::find(const std::string& id) const {
 }
 
 bool AppServer::add(const std::string& id, std::shared_ptr<WindowTarget> target, std::string_view code) {
+    auto share = std::make_unique<Share>(id, std::move(target));
+    return share->setCode(code) && insert(std::move(share));
+}
+
+bool AppServer::insert(std::unique_ptr<Share> share) {
+    const auto& id = share->id();
+    const auto& target = share->target_;
     if (shares_.size() >= 16 || id.empty() || id.size() > 48 || find(id) ||
         id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != std::string::npos ||
         !target || !target->valid()) return false;
@@ -178,15 +193,13 @@ bool AppServer::add(const std::string& id, std::shared_ptr<WindowTarget> target,
         if (existing->window() == target->handle() || existing->gameLayer() == target->handle()) return false;
         if (target->gameLayer() && (existing->window() == target->gameLayer() || existing->gameLayer() == target->gameLayer())) return false;
     }
-    auto share = std::make_unique<Share>(id, target);
-    if (!share->setCode(code)) return false;
     shares_.push_back(std::move(share));
     return true;
 }
 
 int AppServer::run(const std::string& ip, int port, const std::atomic_bool& stop, ServerStatus* status) {
     auto fail = [status](const char* message) {
-        if (status) status->error = message;
+        if (status) std::snprintf(status->error, sizeof(status->error), "%s", message);
         else std::fprintf(stderr, "%s\n", message);
         return 2;
     };
@@ -206,6 +219,7 @@ int AppServer::run(const std::string& ip, int port, const std::atomic_bool& stop
     const auto origin = "https://" + host;
     server.set_pre_routing_handler([&](http::Request& req, http::Response& res) {
         using Result = http::Server::HandlerResponse;
+        if (stop) { res.status = 503; return Result::Handled; }
         res.set_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
         res.set_header("Referrer-Policy", "no-referrer");
         if (!req.isTls || req.get_header_value("Host") != host ||
@@ -224,16 +238,17 @@ int AppServer::run(const std::string& ip, int port, const std::atomic_bool& stop
     server.Get("/presentation-watchdog.js", [](const auto&, auto& res) { asset(res, 205, "text/javascript; charset=utf-8"); });
     server.Get("/viewer.css", [](const auto&, auto& res) { asset(res, 204, "text/css; charset=utf-8"); });
     server.Post("/app/{id}/offer", [&](const http::Request& req, http::Response& res) {
-        if (auto share = find(req.segment)) share->connect(rtc_, ip, req, res);
+        if (auto share = find(req.segment)) share->connect(rtc_, ip, req, res, stop);
         else res.status = 403;
     });
     server.Delete("/app/{id}/session", [&](const auto& req, auto& res) {
         if (auto share = find(req.segment)) share->disconnect(req, res);
         else res.status = 403;
     });
+    if (stop) return 0;
     if (!server.bind_to_port(ip.c_str(), port)) return fail("无法监听，请检查网卡地址或更换被占用的端口。");
     if (status) {
-        status->fingerprint = pin;
+        std::snprintf(status->fingerprint, sizeof(status->fingerprint), "%s", pin.c_str());
         status->ready.store(true, std::memory_order_release);
     } else {
         std::printf("TLS SPKI SHA-256 (base64url): %s\n", pin.c_str());
@@ -250,9 +265,10 @@ int AppServer::run(const std::string& ip, int port, const std::atomic_bool& stop
         Sleep(200);
     }
     const bool failed = ended && !stop;
+    for (auto& share : shares_) share->beginStop();
     server.stop();
     listener.join();
-    // 窗口版停止后进程仍存活，不能依赖 AppServer 析构来断开现有 WebRTC 控制者。
+    // 此时监听线程和请求均已退出，不再有新的会话写入共享列表。
     for (auto& share : shares_) share->stop();
     return failed ? fail("应用共享监听意外结束，请重新启动共享。") : 0;
 }

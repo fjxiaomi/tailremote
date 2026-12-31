@@ -33,7 +33,7 @@ std::shared_ptr<WindowTarget> WindowTarget::bind(HWND window, BindError* error) 
     return pin(window, nullptr, error);
 }
 
-std::shared_ptr<WindowTarget> WindowTarget::pin(HWND window, HWND parent, BindError* error) {
+std::shared_ptr<WindowTarget> WindowTarget::pin(HWND window, HWND parent, BindError* error, const Identity* existing) {
     if (error) *error = BindError::Unavailable;
     DWORD pid = 0;
     if (!window || !GetWindowThreadProcessId(window, &pid) || pid == GetCurrentProcessId() ||
@@ -47,6 +47,13 @@ std::shared_ptr<WindowTarget> WindowTarget::pin(HWND window, HWND parent, BindEr
     }
     auto target = std::shared_ptr<WindowTarget>(new WindowTarget(window, pid, process));
     target->parent_ = parent;
+    if (existing) {
+        // 借用时绝不写回窗口属性。窗口销毁后即使原进程复用了同一 HWND，也必须拒绝。
+        if (existing->pid != pid || existing->window != window || existing->marker[ARRAYSIZE(existing->marker)-1]) return {};
+        target->marker_ = existing->marker;
+        if (!target->marker_.starts_with(L"TailRemote.Window.{") || !target->valid()) return {};
+        return target;
+    }
     GUID id{};
     wchar_t name[40]{};
     if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, 40)) return {};
@@ -57,6 +64,7 @@ std::shared_ptr<WindowTarget> WindowTarget::pin(HWND window, HWND parent, BindEr
         if (error) *error = accessError(pid, GetLastError());
         return {};
     }
+    target->ownsMarker_ = true;
     // 子窗口不支持 DWM 扩展边框查询，子窗口区域在组合授权中与承载窗口客户区核对。
     if (parent ? !target->valid() : !target->frame(bounds)) {
         if (error && target->valid() && !IsIconic(window) && IsWindowVisible(window)) *error = BindError::NoFrame;
@@ -66,8 +74,21 @@ std::shared_ptr<WindowTarget> WindowTarget::pin(HWND window, HWND parent, BindEr
     return target;
 }
 
+WindowTarget::Binding WindowTarget::binding() const {
+    auto identity = [](const WindowTarget* part) {
+        Identity result{};
+        if (part) {
+            result.window = part->window_;
+            result.pid = part->pid_;
+            wcscpy_s(result.marker, part->marker_.c_str());
+        }
+        return result;
+    };
+    return {identity(this), identity(layer_.get()), identity(game_.get())};
+}
+
 WindowTarget::~WindowTarget() {
-    if (!marker_.empty() && GetPropW(window_, marker_.c_str()) == HANDLE(1))
+    if (ownsMarker_ && GetPropW(window_, marker_.c_str()) == HANDLE(1))
         RemovePropW(window_, marker_.c_str());
     CloseHandle(process_);
 }
