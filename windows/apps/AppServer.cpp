@@ -126,7 +126,7 @@ void Share::connect(Rtc& rtc, const std::string& ip, const http::Request& req, h
     auto result = MutJsonDoc::object();
     // 带独立渲染层的模拟器通常消费按下和释放，而不是编辑框的字符消息。
     result.root().set("sdp", answer).set("lease", lease_).set("gameKeys", embedded)
-                 .set("mobileGame", mobileGame);
+                 .set("mobileGame", mobileGame).set("hostedGame", target_->gameInput() != nullptr);
     res.set_content(result.dump(), "application/json");
     diagnosticAt_ = GetTickCount64() + 3500;
     session_ = std::move(session);

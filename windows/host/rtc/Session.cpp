@@ -185,6 +185,16 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
         return;
     }
     std::string_view msg(reinterpret_cast<const char*>(data), len);
+    // 失焦或触摸被系统取消时只清理已发出的按键，不得把未完成的点选当作一次点击。
+    if (self->windowInput_ && msg == "cancel-window-input") {
+        self->input_.release();
+        return;
+    }
+    if (self->windowInput_ && (msg == "game-tap" || msg == "game-direct")) {
+        self->input_.release();
+        self->windowInput_->setGameTap(msg == "game-tap");
+        return;
+    }
     if (self->windowInput_ && msg == "refresh-window") {
         self->stats->refreshWindow.store(true, std::memory_order_release);
         return;

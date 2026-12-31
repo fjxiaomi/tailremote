@@ -2,15 +2,32 @@
 #include "media/WindowTarget.h"
 #include <array>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <thread>
 
 namespace tv {
 // 仅向已授权窗口的消息队列投递事件，不改变系统光标、键盘状态、焦点或输入桌面。
 // 由每个会话单独持有；Input 的互斥锁将投递与断线释放串行化。
 class WindowInput {
 public:
-    explicit WindowInput(std::shared_ptr<WindowTarget> target) : target_(std::move(target)), winit_(target_->usesWinit()) {}
+    explicit WindowInput(std::shared_ptr<WindowTarget> target);
+    // 调用方先释放上一模式的按键。仅影响已获授权的托管游戏，不切换目标。
+    void setGameTap(bool enabled);
     static void receive(void* context, UINT count, const INPUT* events);
 private:
+    // 仅托管 SDL 左键需要区分点选和拖动。尚未确认的按下不计入 buttons_，取消时不能补发点击。
+    struct GamePress {
+        POINT client;
+        RECT area;
+        WORD modifiers;
+        std::chrono::steady_clock::time_point deadline;
+    };
+    void waitForHold(std::stop_token stop);
+    void cancelGamePress();
+    bool commitGamePress(bool tap);
+    bool handlePendingGamePress(DWORD flags, POINT screen);
     void keyboard(const KEYBDINPUT& key);
     void mouse(const MOUSEINPUT& event);
     HWND hit(POINT screen) const;
@@ -36,5 +53,11 @@ private:
     // 前 256 个位置按物理扫描码（含 E0）隔离；后 256 个位置保留给没有扫描码的虚拟键。
     // 左右修饰键与两个回车键分别释放，避免另一个按键仍被按住时误清状态。
     std::array<HWND, 512> held_{};
+    // 输入回调与长按计时器只在此会话内部串行。等待线程最后创建、最先停止并回收。
+    bool gameTap_ = true; // 默认点选；直控模式不延迟任何按下事件。
+    std::optional<GamePress> gamePress_;
+    std::mutex gestureMutex_;
+    std::condition_variable_any gestureChanged_;
+    std::jthread holdWorker_;
 };
 }

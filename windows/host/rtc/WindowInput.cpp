@@ -1,10 +1,87 @@
 #include "WindowInput.h"
 #include <cstdlib>
-#include <thread>
 
 namespace tv {
+WindowInput::WindowInput(std::shared_ptr<WindowTarget> target)
+    : target_(std::move(target)), winit_(target_->usesWinit()) {
+    if (target_->gameInput()) holdWorker_ = std::jthread([this](std::stop_token stop) { waitForHold(stop); });
+}
+
+// 长按不能依赖后续移动包，也不能在 WebRTC 收包线程中休眠。取消、换手势或退出均可唤醒等待。
+void WindowInput::waitForHold(std::stop_token stop) {
+    std::unique_lock lock(gestureMutex_);
+    while (gestureChanged_.wait(lock, stop, [this] { return gamePress_.has_value(); })) {
+        const auto deadline = gamePress_->deadline;
+        const bool changed = gestureChanged_.wait_until(lock, stop, deadline, [this, deadline] {
+            return !gamePress_ || gamePress_->deadline != deadline;
+        });
+        if (stop.stop_requested()) return;
+        if (!changed) commitGamePress(false);
+    }
+}
+
+void WindowInput::setGameTap(bool enabled) {
+    if (!target_->gameInput()) return;
+    std::lock_guard lock(gestureMutex_);
+    cancelGamePress();
+    gameTap_ = enabled;
+}
+
+void WindowInput::cancelGamePress() {
+    gamePress_.reset();
+    gestureChanged_.notify_one();
+}
+
+// 旧版 SDL 在后台收到移入后可能用本地指针重新计算离开位置。若此时左键已按下，
+// 列表会把这次偏移当作拖动。点选时按同一客户区坐标连续投递定位、按下、抬起，
+// 中间不再插入带 MK_LBUTTON 的移动。超过阈值的拖动和长按则只补发起点，继续正常捕获。
+bool WindowInput::commitGamePress(bool tap) {
+    const auto press = *gamePress_;
+    cancelGamePress();
+    HWND game = target_->gameInput();
+    RECT area{};
+    if (!interactive(game) || !target_->inputGameArea(area) || !EqualRect(&area, &press.area)) return false;
+    const LPARAM position = MAKELPARAM(press.client.x, press.client.y);
+    const UINT down = clickMessage(game, WM_LBUTTONDOWN, MK_LBUTTON, press.client);
+    if (!target_->contains(game) || !PostMessageW(game, WM_MOUSEMOVE, press.modifiers, position) ||
+        !PostMessageW(game, down, press.modifiers | MK_LBUTTON, position)) return false;
+    const bool released = tap && PostMessageW(game, WM_LBUTTONUP, press.modifiers, position);
+    focused_ = game;
+    if (!released) {
+        buttons_ |= MK_LBUTTON;
+        drag_ = game;
+    }
+    return !tap || released;
+}
+
+// 返回 true 表示本条输入已消费。游戏层移动、失效或断开时丢弃候选，不能转投工作台。
+bool WindowInput::handlePendingGamePress(DWORD flags, POINT screen) {
+    const bool up = (flags & MOUSEEVENTF_LEFTUP) != 0;
+    if (up && !(flags & MOUSEEVENTF_MOVE)) {
+        cancelGamePress();
+        return true;
+    }
+    const auto& press = *gamePress_;
+    POINT client = screen;
+    if (!ScreenToClient(target_->gameInput(), &client)) {
+        cancelGamePress();
+        return true;
+    }
+    // 容忍触摸和鼠标的轻微抖动，按下时的行才是要选择的行。
+    constexpr int slop = 5;
+    const bool move = (flags & ~(MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)) == MOUSEEVENTF_MOVE;
+    if ((up || move) && PtInRect(&press.area, screen) && std::abs(client.x - press.client.x) <= slop &&
+        std::abs(client.y - press.client.y) <= slop) {
+        if (!up) return true;
+        // 若投递抬起时队列已满，保留原始捕获供正常释放路径再尝试一次。
+        return commitGamePress(true) || !(buttons_ & MK_LBUTTON);
+    }
+    return !commitGamePress(false);
+}
+
 void WindowInput::receive(void* context, UINT count, const INPUT* events) {
     auto& self = *static_cast<WindowInput*>(context);
+    std::lock_guard lock(self.gestureMutex_);
     for (UINT i = 0; i < count; ++i) {
         if (events[i].type == INPUT_MOUSE) self.mouse(events[i].mi);
         if (events[i].type == INPUT_KEYBOARD) self.keyboard(events[i].ki);
@@ -66,6 +143,7 @@ HWND WindowInput::keyboardTarget() const {
 
 void WindowInput::keyboard(const KEYBDINPUT& key) {
     const bool up = (key.dwFlags & KEYEVENTF_KEYUP) != 0;
+    if (!up && gamePress_ && !commitGamePress(false)) return;
     if (key.dwFlags & KEYEVENTF_UNICODE) {
         if (up) return;
         HWND dest = keyboardTarget();
@@ -115,6 +193,7 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
     const bool visible = target_->frame(frame);
     POINT screen{frame.left + MulDiv(point_.x, frame.right - frame.left - 1, 65535),
                  frame.top + MulDiv(point_.y, frame.bottom - frame.top - 1, 65535)};
+    if (gamePress_ && handlePendingGamePress(flags, screen)) return;
     // 按住期间模拟会话自己的捕获，不调用系统 SetCapture。即使窗口缩小也要清理原来的按下状态。
     HWND dest = drag_ ? drag_ : (visible ? hit(screen) : nullptr);
     WORD mask = 0;
@@ -151,6 +230,14 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
     // 只有滚轮消息要求屏幕坐标，其余鼠标消息使用命中控件客户区坐标。
     POINT client = screen;
     if (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL && !ScreenToClient(dest, &client)) return;
+    if (gameTap_ && msg == WM_LBUTTONDOWN && !buttons_ && dest == target_->gameInput()) {
+        RECT area{};
+        if (!target_->inputGameArea(area) || !PtInRect(&area, screen)) return;
+        gamePress_ = GamePress{client, area, WORD(state & ~MK_LBUTTON),
+                               std::chrono::steady_clock::now() + std::chrono::milliseconds(500)};
+        gestureChanged_.notify_one();
+        return;
+    }
     if (mask && !up) msg = clickMessage(dest, msg, mask, client);
     const LPARAM location = MAKELPARAM(client.x, client.y);
     // 目标已隐藏或被对话框禁用时，仍应允许原按键抬起，但不能继续发送移动。

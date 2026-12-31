@@ -64,6 +64,11 @@ def desktop_state():
 def check_embedded(cdp, js, session, event, mobile, hosted=None):
     """对独立渲染层验证真实画面持续变化、坐标还原及输入路由，不能把解码帧数当动画。"""
     wait_for(lambda: js('document.querySelector("#mode").value === "game"'))
+    if hosted:
+        assert js('document.querySelector("#mode").selectedOptions[0].textContent') == '游戏点选'
+        assert js("!!document.querySelector('#mode option[value=direct]')")
+    else:
+        assert not js("!!document.querySelector('#mode option[value=direct]')")
     if mobile:
         wait_for(lambda: js('!document.querySelector("#presentation").hidden'))
         assert js('document.documentElement.scrollWidth <= innerWidth')
@@ -118,6 +123,18 @@ def check_embedded(cdp, js, session, event, mobile, hosted=None):
             js(f"document.querySelector('video').dispatchEvent(new KeyboardEvent('{action}',{{code:'KeyD',key:'d'}}))")
             event(expected)
 
+    if hosted:
+        # 触控中断后不能误选中第一行，紧随其后的五次正常抬起应分别命中原始行。
+        js("""(() => {
+            const v=document.querySelector('video'),r=v.getBoundingClientRect();
+            const opts={isPrimary:true, pointerId:7, button:0, buttons:1,
+                clientX:r.x+r.width/2, clientY:r.y+r.height/2};
+            v.dispatchEvent(new PointerEvent('pointerdown', opts));
+            v.dispatchEvent(new PointerEvent('pointercancel', opts));
+        })()""")
+        for y in (30, 70, 110, 150, 190):
+            click(.5, (366+y)/952, 'render-click ', 180, y)
+        print('PASS: 取消触摸不选行，五行逐一选中且没有误滚动', flush=True)
     click(.5, .5, 'render-click ', *((180, 110) if hosted else (659, 344)))
     press_key('render-down', 'render-up')
     if hosted:

@@ -18,6 +18,10 @@ bool moving = false;
 bool workbench = false, pointerKnown = false, pressed = false;
 LPARAM pointerPosition = -1;
 bool sidebarActive = false;
+// 旧 SDL 在后台按住期间可能产生指针离开导致的额外位移。按下坐标和抬起坐标都正确
+// 并不足以判定点选成功，还需检查按住期间是否发生了列表滚动。
+LPARAM listStart = -1;
+bool listDragged = false;
 
 // Iced 并不在收到按钮消息时立即命中测试；它在一轮事件分发结束时统一使用当时的指针位置。
 // 即使按钮本身的坐标正确，后续离开消息也可能让同一批按下和抬起全部失效。
@@ -141,6 +145,7 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         }
         break;
     case WM_MOUSEMOVE:
+        if (hwnd == surface && hwnd == renderer && listStart != -1 && (w & MK_LBUTTON)) listDragged = true;
         if (workbench && hwnd == game) {
             if (pointerPosition != l) pointerKnown = true;
             pointerPosition = l;
@@ -158,6 +163,11 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_LBUTTONUP:
+        if (hwnd == surface && hwnd == renderer && listStart != -1) {
+            if (listDragged || listStart != l) std::puts("render-scroll");
+            else std::printf("render-click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
+            listStart = -1;
+        }
         if (workbench && hwnd == game) pendingButtons.push_back({false, l});
         return 0;
     case WM_LBUTTONDBLCLK:
@@ -167,7 +177,10 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         if (hwnd == local && l == MAKELPARAM(16, 32)) ++localClicks;
         if (hwnd == game && workbench) pendingButtons.push_back({true, l});
         else if (hwnd == game) std::printf("click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
-        if (hwnd == renderer) std::printf("render-click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
+        if (hwnd == surface && hwnd == renderer) {
+            listStart = l;
+            listDragged = false;
+        } else if (hwnd == renderer) std::printf("render-click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
         return 0;
     case WM_RBUTTONDOWN:
         if (hwnd == game) std::puts((w & MK_SHIFT) ? "right-shift" : "right");
@@ -249,6 +262,7 @@ int main(int argc, char** argv) {
             !GetClassNameW(parent, name, 64) || _wcsicmp(name, canvas ? L"Static" : cls.lpszClassName) ||
             !GetWindowTextW(parent, name, 64) || wcscmp(name, canvas ? L"TailRemote Test Layer" : L"RenderWindow")) return 3;
         if (canvas) {
+            cls.style = 0;
             cls.lpszClassName = L"SDL_app";
             if (!RegisterClassW(&cls)) return 6;
         }

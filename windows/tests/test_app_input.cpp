@@ -9,6 +9,9 @@ struct AppInputTestAccess {
     static void packet(Session& s, std::initializer_list<uint8_t> bytes) {
         Session::onDataChannelMessageCb(&s, bytes.begin(), bytes.size());
     }
+    static void command(Session& s, std::string_view message) {
+        Session::onDataChannelMessageCb(&s, reinterpret_cast<const uint8_t*>(message.data()), message.size());
+    }
     static bool isolated(Session& s) { return s.windowInput_ && !s.textFocus_; }
     // 测试不启动编码器，显式模拟首帧已发送；首帧之前的输入应被丢弃。
     static void firstFrame(Session& s) { s.windowReady_ = true; }
@@ -193,6 +196,42 @@ int wmain(int argc, wchar_t** argv) {
         CHECK(full.target->gameFrame(root, rect));
         OffsetRect(&rect, -root.left, -root.top);
         full.target->publishGameArea(rect);
+        {
+            // 模拟五行可滚动列表。真实按钮包可能分隔多个游戏帧，轻微漂移仍应命中按下行，
+            // 取消则不能选中任何一行；实际拖动和超过长按阈值的手势保留独立的按键边沿。
+            Session list(rtc, full, 30, 4000000);
+            Control::firstFrame(list);
+            uint8_t seq = 0;
+            auto pointer = [&](uint8_t op, int rowY) {
+                const int y = MulDiv(70 + rowY, 65535, 359);
+                if (op == 1) Control::packet(list, {op,0,0,128,uint8_t(y),uint8_t(y>>8),++seq,0,0,0});
+                else Control::packet(list, {op,0,0,0,128,uint8_t(y),uint8_t(y>>8),++seq,0,0,0});
+            };
+            pointer(2, 15);
+            Control::command(list, "cancel-window-input");
+            // 同一坐标在直控下保留按住状态，在点选下必须合并成一次选中。
+            Control::command(list, "game-direct");
+            pointer(2, 30);
+            Sleep(100);
+            pointer(3, 30);
+            CHECK(line() == "render-scroll");
+            Control::command(list, "game-tap");
+            for (int y : {30, 70, 110, 150, 190, 30}) {
+                pointer(2, y);
+                Sleep(y == 70 ? 320 : 65);
+                pointer(1, y + 2);
+                pointer(3, y - 2);
+                CHECK(line() == "render-click 180 " + std::to_string(y));
+            }
+            pointer(2, 30);
+            pointer(1, 105);
+            pointer(3, 105);
+            CHECK(line() == "render-scroll");
+            pointer(2, 110);
+            Sleep(650);
+            pointer(3, 110);
+            CHECK(line() == "render-scroll");
+        }
         click(combined, 3);
         CHECK(line() == "render-click 180 110");
         Control::packet(combined, {5,0,0,4,'K','e','y','D'});

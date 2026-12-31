@@ -13,7 +13,6 @@ let current = null;
 let modeChosen = false;
 const keys = new Set();
 const buttons = new Set();
-let lastPoint = null;
 
 // 会话租约只存在于当前页面内存，每次断开只释放本次协商成功的连接。
 function releaseLease(lease) {
@@ -29,11 +28,20 @@ function send(event) {
 
 // 页面失焦、切换输入方式或断开时，向原会话补齐释放消息，避免拖拽或移动键卡住。
 function releaseInput() {
-  for (const code of keys) send({ type: 'key', action: 'up', code });
-  for (const button of buttons) send({ type: 'pointer', action: 'up', button, ...lastPoint });
+  // 取消与真实松手不同：不能在失焦时选中尚未确认的游戏列表项。
+  if ((keys.size || buttons.size) && current?.channel.readyState === 'open') {
+    current.send.cancelPending();
+    current.channel.send('cancel-window-input');
+  }
   keys.clear();
   buttons.clear();
-  lastPoint = null;
+}
+
+// 只有主机确认了独立游戏层才提供直控选项。模式只改变游戏左键时序，不改变授权范围。
+function syncGameMode(s) {
+  if (s?.ready && s.hostedGame && s.channel.readyState === 'open') {
+    s.channel.send($('mode').value === 'direct' ? 'game-direct' : 'game-tap');
+  }
 }
 
 function close(s, message) {
@@ -188,6 +196,7 @@ $('login').onsubmit = async e => {
     $('login').hidden = true;
     $('stage').hidden = false;
     s.ready = true;
+    syncGameMode(s);
     monitorPlayback(s);
     if (s.mobileGame) paintMobileGame(s);
     if (video.paused) playStream(s);
@@ -226,7 +235,16 @@ $('login').onsubmit = async e => {
     if (s !== current) return releaseLease(result.lease);
     s.lease = result.lease;
     s.mobileGame = result.mobileGame === true;
-    if (!modeChosen) $('mode').value = result.gameKeys ? 'game' : 'app';
+    s.hostedGame = result.hostedGame === true;
+    const mode = $('mode');
+    mode.querySelector('[value="game"]').textContent = s.hostedGame ? '游戏点选' : '游戏按键';
+    const direct = mode.querySelector('[value="direct"]');
+    if (s.hostedGame && !direct) mode.add(new Option('游戏直控', 'direct'));
+    if (!s.hostedGame && direct) {
+      if (mode.value === 'direct') modeChosen = false;
+      direct.remove();
+    }
+    if (!modeChosen) mode.value = result.gameKeys ? 'game' : 'app';
     await pc.setRemoteDescription({ type: 'answer', sdp: result.sdp });
   } catch { close(s, '连接失败，请检查网络或浏览器支持。'); }
 };
@@ -259,7 +277,6 @@ for (const action of ['down','move','up']) {
       try { video.setPointerCapture(e.pointerId); } catch {}
       buttons.add(e.button);
     } else if (next === 'up' && !buttons.delete(e.button)) return;
-    lastPoint = p;
     send({ type: 'pointer', action: next, button: e.button, buttons: e.buttons, ...p });
   });
 }
@@ -285,7 +302,7 @@ video.onkeydown = e => {
 video.onkeyup = e => {
   if (keys.delete(e.code)) send({ type: 'key', action: 'up', code: e.code });
 };
-$('mode').onchange = () => { modeChosen = true; releaseInput(); video.focus(); };
+$('mode').onchange = () => { modeChosen = true; releaseInput(); syncGameMode(current); video.focus(); };
 $('write').onclick = () => { $('composer').hidden = false; $('composer').elements[0].focus(); };
 $('cancel').onclick = () => { $('composer').reset(); $('composer').hidden = true; video.focus(); };
 $('composer').onsubmit = e => {
