@@ -23,6 +23,8 @@ struct Display {
     HWND window{};
     // 非空时必须使用这一实例的窗口采集和专用输入路径，禁止回退到显示器。
     std::shared_ptr<WindowTarget> target;
+    // 仅供应用共享使用。兼容档依然采集授权的 HWND，只改变像素转换和编码路径。
+    bool windowReadback = false;
     bool primary;
     UINT vendor;
     std::string gpu;
@@ -58,8 +60,9 @@ public:
     }
     ID3D11Device* device() const { return device_.Get(); }
     ID3D11Texture2D* texture() const { return surface_.Get(); }
-    const uint8_t* nv12Data() const { return softwareGdiFallback_ ? nv12Buffer_.data() : nullptr; }
-    bool isSoftwareCapture() const { return softwareGdiFallback_; }
+    const uint8_t* nv12Data() const { return isSoftwareCapture() ? nv12Buffer_.data() : nullptr; }
+    bool isSoftwareCapture() const { return softwareGdiFallback_ || windowReadback_; }
+    bool usesWindowReadback() const { return windowReadback_; }
     bool hasCapturedFrame() const { return capturedFrame_ != nullptr; }
     uint32_t probedBridgePid() const { return probedBridgePid_; }
     void setSoftwareBridgeRecoveryPolicy(uint64_t probeDelayMs, uint32_t suppressedPid,
@@ -67,6 +70,8 @@ public:
     bool resizeOutput(int width, int height, std::string* err);
     // 窗口调整尺寸时 WGC 帧池仍为旧尺寸，重新建池前以实际内容尺寸重算编码分辨率。
     SIZE windowSize() const { return windowSize_; }
+    // 仅供采集线程恢复原窗口的 WGC 帧池；复用现有 D3D 设备和编码器。
+    bool refreshWindowCapture(const Display& source);
     int width() const { return width_; }
     int height() const { return height_; }
     uint64_t captureTimeNs() const { return captureTimeNs_; }
@@ -86,6 +91,8 @@ private:
                                    IDXGIOutput1* fallbackOutput, bool currentHdr);
     static bool isSecureDesktopActive();
     bool init(const Display& display, std::string* err, int targetWidth, int targetHeight, bool hdrOutput);
+    bool initWindowReadback(const Display& display, std::string* err);
+    bool readWindowPixels(ID3D11Texture2D* frame, const D3D11_TEXTURE2D_DESC& desc, std::string* err);
     bool openBridge(bool showCursor, bool requireBorderless = true);
     ULONGLONG firstWgcFrameBy_{};
     ULONGLONG firstBridgeFrameBy_{};
@@ -126,6 +133,8 @@ private:
     LUID adapterLuid_{};
     bool monitorCapture_ = false;
     SIZE windowSize_{};
+    bool windowReadback_ = false;
+    ComPtr<ID3D11Texture2D> windowStaging_;
     bool usingFallbackAdapter_ = false;
     bool gdiSecureFallback_ = false;
     bool softwareGdiFallback_ = false;

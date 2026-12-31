@@ -21,6 +21,20 @@ using namespace tv;
 
 // 用子进程的两个真实 HWND 检查授权边界；无须采集桌面，也不依赖浏览器和 GPU。
 int wmain(int argc, wchar_t** argv) {
+    // 普通静态窗口不重建；嵌入式渲染、输入后静默和手动恢复均按真实到帧独立计时。
+    WindowFrameRecovery ordinary{100, false};
+    CHECK(!ordinary.shouldReopen(8000, false, false, false));
+    CHECK(!ordinary.shouldReopen(8010, false, true, false));
+    CHECK(!ordinary.shouldReopen(8050, true, false, false));
+    CHECK(!ordinary.shouldReopen(8400, false, false, false));
+    CHECK(!ordinary.shouldReopen(8500, false, true, false));
+    CHECK(ordinary.shouldReopen(8750, false, true, false));
+    CHECK(!ordinary.shouldReopen(8751, false, false, true));
+    CHECK(ordinary.shouldReopen(9950, true, false, false));
+    WindowFrameRecovery embedded{100, true};
+    CHECK(!embedded.shouldReopen(1599, false, false, false));
+    CHECK(embedded.shouldReopen(1600, false, false, false));
+    CHECK(!embedded.shouldReopen(3100, true, false, false));
     CHECK(argc == 2 || argc == 3);
     const bool sdl = argc == 3;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -144,6 +158,35 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(line() == "enabled");
     click(next, 11);
     CHECK(line() == "click 400 240");
+    CHECK(PostMessageW(b.window, WM_APP + 5, 0, 0));
+    UINT_PTR container = 0;
+    CHECK(std::sscanf(line().c_str(), "renderer %llu", &container) == 1 && container);
+    HWND parent = reinterpret_cast<HWND>(container);
+    CHECK(b.target->contains(parent));
+    // 表面归测试进程所有，不是授权窗口的进程。只能将不可交互的整块覆盖层
+    // 视作渲染内容，活动跨进程控件和局部禁用控件必须拒绝命中。
+    HWND overlay = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+        0, 0, 640, 360, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(overlay && !b.target->contains(overlay));
+    CHECK(!b.target->hasEmbeddedSurface());
+    click(next, 13);
+    EnableWindow(overlay, FALSE);
+    CHECK(SetWindowPos(overlay, nullptr, 0, 0, 550, 350, SWP_NOACTIVATE | SWP_NOZORDER));
+    CHECK(!b.target->embeddedSurface(parent, overlay));
+    click(next, 15);
+    CHECK(SetWindowPos(overlay, nullptr, 0, 0, 640, 360, SWP_NOACTIVATE | SWP_NOZORDER));
+    CHECK(b.target->hasEmbeddedSurface() && !a.target->hasEmbeddedSurface());
+    CHECK(b.target->embeddedSurface(parent, overlay));
+    click(next, 17);
+    CHECK(line() == "render-click 360 180");
+    Control::packet(next, {5,0,0,4,'K','e','y','D'});
+    Control::packet(next, {6,0,0,4,'K','e','y','D'});
+    CHECK(line() == "render-down" && line() == "render-up");
+    MSG unexpected{};
+    CHECK(!PeekMessageW(&unexpected, overlay, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE));
+    CHECK(!PeekMessageW(&unexpected, overlay, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE));
+    CHECK(DestroyWindow(overlay));
+    CHECK(!b.target->hasEmbeddedSurface());
     CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0));
     for (int i = 0; i < 100 && a.target->valid(); ++i) Sleep(10);
     CHECK(!a.target->valid() && b.target->valid());

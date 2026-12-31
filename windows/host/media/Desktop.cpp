@@ -389,7 +389,7 @@ std::unique_ptr<Desktop> Desktop::create(const Display& display, std::string* er
 
 bool Desktop::resizeOutput(int width, int height, std::string* err) {
     if (width == width_ && height == height_) return true;
-    if (softwareGdiFallback_) {
+    if (isSoftwareCapture()) {
         width_ = width;
         height_ = height;
         nv12Buffer_.resize(size_t(width) * size_t(height) * 3 / 2);
@@ -419,6 +419,48 @@ bool Desktop::resizeOutput(int width, int height, std::string* err) {
     return !capturedFrame_ || convert(capturedFrame_.Get(), err, capturedRotation_);
 }
 
+// 模拟器与硬件编码器共用显卡时，驱动重置可能导致编码永久停在最后一帧。
+// 优先使用独立的 WARP 设备和 CPU 编码。系统不支持时仅替换 WGC 的 D3D 设备，不采集显示器。
+bool Desktop::initWindowReadback(const Display& display, std::string* err) {
+    if (!display.target || !display.window || monitorCapture_) return false;
+    for (auto type : {D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE}) {
+        ComPtr<ID3D11Device> device;
+        ComPtr<ID3D11DeviceContext> context;
+        HRESULT hr = D3D11CreateDevice(nullptr, type, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                                       D3D11_SDK_VERSION, &device, nullptr, &context);
+        if (!setHrError(hr, "Create window readback device", err)) continue;
+        ComPtr<ID3D10Multithread> guard;
+        if (!setHrError(context.As(&guard), "Window multithread protection", err)) continue;
+        guard->SetMultithreadProtected(TRUE);
+        if (!display.target->valid()) return false;
+        auto capture = GraphicsCapture::create(monitor_, device.Get(), display.window, false, false,
+                                               err, nullptr, false, true);
+        if (!capture) continue;
+        if (!display.target->valid()) return false;
+        device_ = std::move(device);
+        context_ = std::move(context);
+        graphics_ = std::move(capture);
+        windowReadback_ = true;
+        colorConvertMode_ = "window_cpu_bt709";
+        nv12Buffer_.resize(size_t(width_) * size_t(height_) * 3 / 2);
+        if (err) err->clear();
+        return true;
+    }
+    return false;
+}
+
+bool Desktop::refreshWindowCapture(const Display& source) {
+    if (monitorCapture_ || !graphics_ || !source.target || !source.window ||
+        source.window != source.target->handle() || !source.target->valid() ||
+        IsIconic(source.window) || !IsWindowVisible(source.window) || isCurrentProcessSessionLocked()) return false;
+    // 先启动替代帧池再释放旧帧池。创建失败仍保留现有采集，绝不退回显示器或桌面截图。
+    auto next = GraphicsCapture::create(monitor_, device_.Get(), source.window, false, false,
+                                        nullptr, nullptr, hdr_, true);
+    if (!next || !source.target->valid()) return false;
+    graphics_ = std::move(next);
+    return true;
+}
+
 bool Desktop::init(const Display& display, std::string* err, int targetWidth, int targetHeight, bool hdrOutput) {
     if (display.target && (!display.window || display.window != display.target->handle() ||
                            !display.target->valid())) return false;
@@ -438,6 +480,7 @@ bool Desktop::init(const Display& display, std::string* err, int targetWidth, in
     width_ = targetWidth >= 2 ? std::max(2, targetWidth & ~1) : nativeW;
     height_ = targetHeight >= 2 ? std::max(2, targetHeight & ~1) : nativeH;
 
+    if (display.windowReadback) return initWindowReadback(display, err);
     ComPtr<IDXGIAdapter1> captureAdapter = display.adapter;
     DXGI_ADAPTER_DESC1 adapter{};
     bool isSoftwareAdapter = !captureAdapter;

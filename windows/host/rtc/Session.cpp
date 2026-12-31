@@ -175,6 +175,8 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
     if (self->windowInput_ && !self->windowReady_.load(std::memory_order_acquire)) return;
     if (data[0] >= TR_WIRE_OP_MOUSE_MOVE && data[0] <= TR_WIRE_OP_PEN) {
         self->input_.receiveBinary(data, len);
+        if (self->windowInput_ && data[0] >= TR_WIRE_OP_MOUSE_DOWN && data[0] <= TR_WIRE_OP_TEXT)
+            self->stats->windowInteraction.store(true, std::memory_order_release);
         if (self->textFocus_ &&
             ((len == 11 && data[0] == TR_WIRE_OP_MOUSE_UP && data[2] == 0) ||
              (len == 20 && data[0] == TR_WIRE_OP_PEN && (data[1] & 0x03u) == TR_WIRE_PEN_UP))) {
@@ -183,6 +185,10 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
         return;
     }
     std::string_view msg(reinterpret_cast<const char*>(data), len);
+    if (self->windowInput_ && msg == "refresh-window") {
+        self->stats->refreshWindow.store(true, std::memory_order_release);
+        return;
+    }
     if (msg == "request-keyframe") {
         const uint64_t now = GetTickCount64();
         uint64_t prev = self->lastKeyframeReqMs_.load(std::memory_order_relaxed);

@@ -1,10 +1,15 @@
 import { inputSender } from './input-sender.js';
+import { createPresentationWatchdog } from './presentation-watchdog.js';
 
 const $ = id => document.getElementById(id);
 const video = $('screen');
+const presentation = $('presentation');
+const touchViewer = navigator.userAgentData?.mobile === true ||
+  (navigator.maxTouchPoints > 0 && (matchMedia('(pointer: coarse)').matches || matchMedia('(hover: none)').matches));
 const app = location.pathname.split('/').pop();
 $('app').textContent = $('name').textContent = app;
 let current = null;
+let modeChosen = false;
 const keys = new Set();
 const buttons = new Set();
 let lastPoint = null;
@@ -35,6 +40,10 @@ function close(s, message) {
   releaseInput();
   current = null;
   clearTimeout(s.timer);
+  s.watchdog?.stop();
+  cancelAnimationFrame(s.paint);
+  presentation.hidden = $('resume').hidden = true;
+  presentation.width = presentation.height = 0;
   s.send.cancelPending();
   s.pc.close();
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -46,6 +55,116 @@ function close(s, message) {
   $('status').textContent = message;
   $('code').focus();
 }
+
+// 触屏端的模拟器画面通过独立画布提交，避免系统视频合成层只显示首帧。
+// 仍由同一条 WebRTC 轨道解码。按显示时钟限速，不读取像素、不保存画面，不改变命中区域。
+function paintMobileGame(s) {
+  const ctx = presentation.getContext('2d', { alpha: false });
+  if (!ctx) return;
+  let last = -Infinity;
+  function paint(now) {
+    if (current !== s) return;
+    if (now - last >= 31 && document.visibilityState === 'visible' && !video.paused &&
+        video.readyState >= 2 && video.videoWidth && video.videoHeight) {
+      if (presentation.width !== video.videoWidth || presentation.height !== video.videoHeight) {
+        presentation.width = video.videoWidth;
+        presentation.height = video.videoHeight;
+      }
+      try {
+        ctx.drawImage(video, 0, 0);
+        presentation.hidden = false;
+        last = now;
+      } catch {
+        // 设备不支持直接绘制流媒体时立即露出原生视频，不能保留上一张静止画面。
+        presentation.hidden = true;
+        return;
+      }
+    }
+    s.paint = requestAnimationFrame(paint);
+  }
+  s.paint = requestAnimationFrame(paint);
+}
+
+// 部分手机要求在播放器可见后或由手势触发播放。异步回调不得修改后续连接。
+function playStream(s) {
+  if (current !== s || !video.srcObject) return;
+  video.play().catch(error => {
+    if (current !== s || !video.paused || error.name === 'AbortError') return;
+    if (error.name !== 'NotAllowedError') return close(s, '无法播放远程画面。');
+    $('stage').hidden = $('resume').hidden = false;
+  });
+}
+
+// 浏览器恢复前台后，分别处理播放器暂停、网络解码停滞和主机采集停止三种情况。
+function refreshVideo(s, reopen = false) {
+  if (!s || current !== s || !s.ready) return;
+  if (video.srcObject && video.paused) playStream(s);
+  if (s.channel.readyState !== 'open') return;
+  if (reopen) s.channel.send('refresh-window');
+  s.channel.send('request-keyframe');
+}
+
+function monitorPlayback(s) {
+  let previous = null;
+  let stalled = 0;
+  s.watchdog = createPresentationWatchdog({
+    video,
+    isSessionActive: () => current === s && s.ready,
+    checkIntervalMs: 2000,
+    minDecodedDelta: 2,
+    readDiag: async () => {
+      const stats = await s.pc.getStats().catch(() => null);
+      if (!stats || current !== s) return null;
+      let inbound;
+      stats.forEach(row => {
+        if (row.type === 'inbound-rtp' && row.kind === 'video') inbound = row;
+      });
+      if (typeof inbound?.framesDecoded !== 'number') return null;
+      const count = inbound.framesDecoded;
+      stalled = count === previous ? stalled + 1 : 0;
+      previous = count;
+      // 发送端静态时也会定期重发。如果连解码计数都不动，先请求关键帧，再恢复采集。
+      if (stalled === 1 || stalled === 3) refreshVideo(s, stalled === 3);
+      return inbound;
+    },
+    onResumeVideo: () => refreshVideo(s),
+    onRequestKeyframe: () => refreshVideo(s),
+    onReconnect: () => close(s, '视频显示未能恢复，请重新连接。'),
+  });
+  s.watchdog.start();
+}
+
+$('resume').onclick = () => {
+  if (!current) return;
+  playStream(current);
+  video.focus();
+};
+$('refresh').onclick = () => {
+  refreshVideo(current, true);
+  video.focus();
+};
+video.onpause = () => {
+  current?.watchdog?.onPause();
+  if (document.visibilityState === 'visible' && video.srcObject) refreshVideo(current);
+};
+video.onplaying = () => {
+  $('resume').hidden = true;
+  current?.watchdog?.onPlaying();
+};
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return releaseInput();
+  const s = current;
+  if (!s?.ready) return;
+  s.watchdog?.reset();
+  if (s.mobileGame && s.stream) {
+    // 从后台恢复时重挂原视频轨道，不创建第二个控制会话。
+    presentation.hidden = true;
+    video.srcObject = null;
+    video.srcObject = s.stream;
+    playStream(s);
+  }
+  refreshVideo(s);
+});
 
 $('login').onsubmit = async e => {
   e.preventDefault();
@@ -68,14 +187,19 @@ $('login').onsubmit = async e => {
     $('login').hidden = true;
     $('stage').hidden = false;
     s.ready = true;
+    monitorPlayback(s);
+    if (s.mobileGame) paintMobileGame(s);
+    if (video.paused) playStream(s);
     video.focus();
   };
-  channel.onopen = video.onloadeddata = show;
+  channel.onopen = video.onloadeddata = video.oncanplay = show;
   channel.onclose = () => close(s, '控制通道已断开。');
   pc.ontrack = ({ track }) => {
     if (s !== current || track.kind !== 'video') return;
-    video.srcObject = new MediaStream([track]);
-    video.play().catch(() => close(s, '无法播放远程画面。'));
+    s.stream = new MediaStream([track]);
+    video.muted = video.playsInline = true;
+    video.srcObject = s.stream;
+    playStream(s);
   };
   pc.onconnectionstatechange = () => {
     if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) close(s, '连接已结束。');
@@ -84,7 +208,7 @@ $('login').onsubmit = async e => {
     pc.addTransceiver('video', { direction: 'recvonly' });
     await pc.setLocalDescription(await pc.createOffer());
     if (s !== current) return;
-    const body = JSON.stringify({ code: $('code').value, sdp: pc.localDescription.sdp });
+    const body = JSON.stringify({ touchViewer, code: $('code').value, sdp: pc.localDescription.sdp });
     $('code').value = '';
     const res = await fetch(`/app/${app}/offer`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
     const errors = {
@@ -98,6 +222,8 @@ $('login').onsubmit = async e => {
     const result = await res.json();
     if (s !== current) return releaseLease(result.lease);
     s.lease = result.lease;
+    s.mobileGame = result.mobileGame === true;
+    if (!modeChosen) $('mode').value = result.gameKeys ? 'game' : 'app';
     await pc.setRemoteDescription({ type: 'answer', sdp: result.sdp });
   } catch { close(s, '连接失败，请检查网络或浏览器支持。'); }
 };
@@ -126,7 +252,8 @@ for (const action of ['down','move','up']) {
     const next = changed ? (held ? 'down' : 'up') : action;
     if (next === 'down') {
       video.focus();
-      video.setPointerCapture(e.pointerId);
+      // 触摸屏通常已经隐式捕获指针，不能让不支持显式捕获的内核阻断按下指令。
+      try { video.setPointerCapture(e.pointerId); } catch {}
       buttons.add(e.button);
     } else if (next === 'up' && !buttons.delete(e.button)) return;
     lastPoint = p;
@@ -155,7 +282,7 @@ video.onkeydown = e => {
 video.onkeyup = e => {
   if (keys.delete(e.code)) send({ type: 'key', action: 'up', code: e.code });
 };
-$('mode').onchange = () => { releaseInput(); video.focus(); };
+$('mode').onchange = () => { modeChosen = true; releaseInput(); video.focus(); };
 $('write').onclick = () => { $('composer').hidden = false; $('composer').elements[0].focus(); };
 $('cancel').onclick = () => { $('composer').reset(); $('composer').hidden = true; video.focus(); };
 $('composer').onsubmit = e => {

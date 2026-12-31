@@ -32,6 +32,36 @@ inline constexpr uint64_t kSoftwareBridgeProbeMs = 2000;
 inline constexpr uint64_t kSoftwareBridgeSuppressCooldownMs = 60000;
 inline constexpr uint64_t kActiveStreamLivenessTimeoutMs = 8000;
 
+// 按 WGC 实际到帧计时，而不是按编码器重发旧帧计时。普通静态窗口不轮询重建；
+// 嵌套渲染表面可能仍在更新却没有通知外框，因此在持续静默时做低频恢复。
+struct WindowFrameRecovery {
+    uint64_t lastFrame;
+    bool embedded;
+    uint64_t firstInput = 0;
+    uint64_t nextAllowed = 0;
+    bool manual = false;
+    bool awaitFresh = false;
+
+    bool shouldReopen(uint64_t now, bool fresh, bool input, bool requested) {
+        manual |= requested;
+        if (fresh) {
+            lastFrame = now;
+            firstInput = 0;
+        } else if (input && !firstInput) {
+            firstInput = now;
+        }
+        if (now < nextAllowed) return false;
+        const bool staleInput = firstInput && now - firstInput >= 250;
+        const bool staleSurface = embedded && now - lastFrame >= 1500;
+        if (!manual && !staleInput && !staleSurface) return false;
+        manual = false;
+        firstInput = 0;
+        nextAllowed = now + 1200;
+        lastFrame = now;
+        return true;
+    }
+};
+
 inline DuplicationErrorKind classifyDuplicationError(long hr) {
     const uint32_t code = static_cast<uint32_t>(hr);
     switch (code) {

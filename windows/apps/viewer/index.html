@@ -29,10 +29,13 @@
       </div>
     </form>
     <section id="stage" hidden>
-      <video id="screen" muted playsinline autoplay tabindex="0" aria-label="远程应用"></video>
+      <video id="screen" muted playsinline webkit-playsinline autoplay tabindex="0" aria-label="远程应用"></video>
+      <canvas id="presentation" hidden aria-hidden="true"></canvas>
+      <button id="resume" hidden>点击继续播放</button>
       <nav>
         <strong id="name"></strong>
         <select id="mode" aria-label="输入模式"><option value="app">应用输入</option><option value="game">游戏按键</option></select>
+        <button id="refresh" aria-label="刷新画面" title="刷新画面"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button>
         <button id="write">文字</button><button id="full">全屏</button><button id="quit">断开</button>
       </nav>
       <form id="composer" hidden><input placeholder="发送文字到当前控件" autocomplete="off" maxlength="1024" aria-label="远程文字"><button>发送</button><button type="button" id="cancel">取消</button></form>

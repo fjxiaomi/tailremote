@@ -277,6 +277,7 @@ VideoPipeline::VideoPipeline(Display display,
                     }
 
                     bool valid = false;
+                    WindowFrameRecovery recovery{GetTickCount64(), currentDisplay.target && currentDisplay.target->hasEmbeddedSurface()};
                     uint64_t lastContentUs = 0;
                     int settleRemaining = 0;
                     int lastPacedFps = 0;
@@ -386,6 +387,20 @@ VideoPipeline::VideoPipeline(Display display,
                             break;
                         }
                         const bool changed = (res == CaptureResult::Frame);
+                        if (currentDisplay.target) {
+                            // 点击后若只收到超时，重开原窗口采集。下一张真实画面才请求关键帧，
+                            // 避免把缓存中的静止画面误认作恢复成功。
+                            if (changed && recovery.awaitFresh) {
+                                stats->forceKeyFrame.store(true, std::memory_order_release);
+                                recovery.awaitFresh = false;
+                            }
+                            if (recovery.shouldReopen(GetTickCount64(), changed,
+                                    stats->windowInteraction.exchange(false, std::memory_order_acq_rel),
+                                    stats->refreshWindow.exchange(false, std::memory_order_acq_rel))) {
+                                if (desktop->refreshWindowCapture(currentDisplay)) recovery.awaitFresh = true;
+                                else stats->forceKeyFrame.store(true, std::memory_order_release);
+                            }
+                        }
                         if (changed) {
                             if (!desktop->isSoftwareCapture()) {
                                 resetSoftwareBridgeRecovery(bridgeRecovery);
@@ -415,12 +430,18 @@ VideoPipeline::VideoPipeline(Display display,
                             std::string encErr;
                             bool encOk = true;
                             if (!encoder) {
-                                encoder = desktop->texture()
-                                    ? selectEncoder(desktop->texture(), currentDisplay.vendor, codec,
-                                                    fps, rate, implementation, failed, &encErr, h264Profile, desktop->isHdrOutput(),
-                                                    reuse)
-                                    : selectNv12Encoder(desktop->width(), desktop->height(), codec,
-                                                        fps, rate, implementation, failed, &encErr, h264Profile);
+                                if (desktop->usesWindowReadback()) {
+                                    // 兼容路径跳过硬件编码探测，避免反复选中已丢失的显卡设备。
+                                    encoder = selectSoftwareEncoder(desktop->width(), desktop->height(), codec,
+                                                                    fps, rate, implementation, failed, &encErr, h264Profile);
+                                } else if (desktop->texture()) {
+                                    encoder = selectEncoder(desktop->texture(), currentDisplay.vendor, codec,
+                                                            fps, rate, implementation, failed, &encErr, h264Profile,
+                                                            desktop->isHdrOutput(), reuse);
+                                } else {
+                                    encoder = selectNv12Encoder(desktop->width(), desktop->height(), codec,
+                                                                fps, rate, implementation, failed, &encErr, h264Profile);
+                                }
                                 if (!encoder && desktop->isHdrOutput()) {
                                     hdrFallback = true;
                                     recreateRequested = true;

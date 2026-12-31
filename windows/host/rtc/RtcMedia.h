@@ -24,6 +24,9 @@ struct StreamStats {
     std::atomic_uint64_t maxSize{0};
     std::atomic_bool showCursor{false};
     std::atomic_bool forceKeyFrame{false};
+    // 数据通道只提交请求，WGC 对象仅在采集线程上操作。频繁输入合并成一个待确认的变化。
+    std::atomic_bool windowInteraction{false};
+    std::atomic_bool refreshWindow{false};
     std::atomic_int motionLimit{0};
     int maxBitrate = 0;
     int width = 0, height = 0;

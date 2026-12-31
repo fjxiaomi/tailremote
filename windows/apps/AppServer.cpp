@@ -30,6 +30,7 @@ bool Share::selectDisplay(Display& out) const {
     out.window = target_->handle();
     out.target = target_;
     out.monitor = MonitorFromWindow(out.window, MONITOR_DEFAULTTONEAREST);
+    if (out.windowReadback) return true;
     // 虚拟显示器可能没有 DXGI 输出。WGC 只需要 D3D 设备，优先使用目标所在适配器，
     // 找不到时选择一块硬件适配器，但采集源仍然是同一个 HWND，不能回退到显示器。
     for (auto& d : displays()) {
@@ -83,17 +84,28 @@ void Share::connect(Rtc& rtc, const std::string& ip, const http::Request& req, h
     if (sdp.empty() || sdp.find('\0') != std::string::npos) { res.status = 400; return; }
     if (isCurrentProcessSessionLocked()) { res.status = 423; return; }
     Display display{};
+    // 仅对触屏端观看嵌入式渲染窗口启用兼容档。高动态模拟器在手机上优先保障
+    // 持续解码，普通应用和电脑仍沿用原来的画质、帧率及码率上限。
+    const bool embedded = target_->hasEmbeddedSurface();
+    const bool mobileGame = embedded && doc.root().boolean("touchViewer", false);
+    display.windowReadback = mobileGame;
     if (!selectDisplay(display)) { res.status = 410; return; }
-    auto session = std::make_unique<Session>(rtc, std::move(display), 60, 25000000);
+    const bool portrait = display.bounds.bottom - display.bounds.top > display.bounds.right - display.bounds.left;
+    const int maxWidth = mobileGame ? (portrait ? 540 : 960) : 0;
+    const int maxHeight = mobileGame ? (portrait ? 960 : 540) : 0;
+    auto session = std::make_unique<Session>(rtc, std::move(display), mobileGame ? 30 : 60,
+                                             mobileGame ? 3000000 : 25000000);
     std::string answer, error;
     // 客户端不能指定显示器、窗口、输入后端或请求系统音频。仅对当前绑定地址发布 ICE 候选。
-    if (!session->valid() || !session->answer(sdp, {ip}, false, answer, error, "H264", "", true)) {
+    if (!session->valid() || !session->answer(sdp, {ip}, false, answer, error, "H264", "", true, 0, maxWidth, maxHeight)) {
         res.status = 400; return;
     }
     lease_ = settings::generateLocalKey();
     if (lease_.empty() || !target_->valid()) { res.status = 503; return; }
     auto result = MutJsonDoc::object();
-    result.root().set("sdp", answer).set("lease", lease_);
+    // 带独立渲染层的模拟器通常消费按下和释放，而不是编辑框的字符消息。
+    result.root().set("sdp", answer).set("lease", lease_).set("gameKeys", embedded)
+                 .set("mobileGame", mobileGame);
     res.set_content(result.dump(), "application/json");
     diagnosticAt_ = GetTickCount64() + 3500;
     session_ = std::move(session);
@@ -189,6 +201,7 @@ int AppServer::run(const std::string& ip, int port, const std::atomic_bool& stop
     server.Get("/app/{id}", [](const auto&, auto& res) { asset(res, 201, "text/html; charset=utf-8"); });
     server.Get("/viewer.js", [](const auto&, auto& res) { asset(res, 202, "text/javascript; charset=utf-8"); });
     server.Get("/input-sender.js", [](const auto&, auto& res) { asset(res, 203, "text/javascript; charset=utf-8"); });
+    server.Get("/presentation-watchdog.js", [](const auto&, auto& res) { asset(res, 205, "text/javascript; charset=utf-8"); });
     server.Get("/viewer.css", [](const auto&, auto& res) { asset(res, 204, "text/css; charset=utf-8"); });
     server.Post("/app/{id}/offer", [&](const http::Request& req, http::Response& res) {
         if (auto share = find(req.segment)) share->connect(rtc_, ip, req, res);

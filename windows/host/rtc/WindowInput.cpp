@@ -34,7 +34,9 @@ HWND WindowInput::hit(POINT screen) const {
         if (!ScreenToClient(parent, &client) || !GetClientRect(parent, &bounds) || !PtInRect(&bounds, client)) return nullptr;
         HWND child = ChildWindowFromPointEx(parent, client, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
         if (child == parent) return parent;
-        if (!target_->contains(child)) return nullptr;
+        // 输入命中禁用的嵌入式渲染层时，由已授权的同进程父容器接收；不能直接向
+        // 其他进程发送消息。后续鼠标坐标按父容器客户区换算，按键也跟随这次点击。
+        if (!target_->contains(child)) return target_->embeddedSurface(parent, child) ? parent : nullptr;
         parent = child;
     }
     return nullptr;

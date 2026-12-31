@@ -54,7 +54,7 @@ bool Desktop::isSecureDesktopActive() {
 const char* Desktop::captureMode() const {
     if (softwareGdiFallback_) return "gdi_software";
     if (wgcBridge_) return "wgc_bridge";
-    if (graphics_) return "wgc";
+    if (graphics_) return windowReadback_ ? "wgc_cpu" : "wgc";
     if (duplication_) return "dxgi";
     if (gdiSecureFallback_) return "gdi_secure";
     return "none";
@@ -120,6 +120,28 @@ void Desktop::resetCachedCaptureState() {
     lastShowCursor_ = false;
 }
 
+// 直接从窗口采集帧读回 BGRA，不访问桌面 DC。帧池尺寸变化时上层会重建 Desktop。
+bool Desktop::readWindowPixels(ID3D11Texture2D* frame, const D3D11_TEXTURE2D_DESC& desc, std::string* err) {
+    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width < 2 || desc.Height < 2) {
+        if (err) *err = "Unexpected WGC window format";
+        return false;
+    }
+    if (!windowStaging_) {
+        D3D11_TEXTURE2D_DESC staging = desc;
+        staging.Usage = D3D11_USAGE_STAGING;
+        staging.BindFlags = staging.MiscFlags = 0;
+        staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (!setHrError(device_->CreateTexture2D(&staging, nullptr, &windowStaging_), "Create window staging texture", err)) return false;
+    }
+    context_->CopyResource(windowStaging_.Get(), frame);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (!setHrError(context_->Map(windowStaging_.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map WGC frame", err)) return false;
+    bgraToNv12Bt709Scaled(static_cast<const uint8_t*>(mapped.pData), int(mapped.RowPitch),
+                          int(desc.Width), int(desc.Height), width_, height_, nv12Buffer_.data());
+    context_->Unmap(windowStaging_.Get(), 0);
+    return true;
+}
+
 CaptureResult Desktop::captureFrame(unsigned timeout, bool showCursor, std::string* err) {
     // 窗口共享不传输本地用户在其他应用上产生的光标形状。
     cursorShape_ = monitorCapture_ ? querySystemCursorShape() : "default";
@@ -175,7 +197,7 @@ CaptureResult Desktop::captureFrame(unsigned timeout, bool showCursor, std::stri
             sizeMismatch = true;
             return;
         }
-        if (!convert(texture, err)) convertFailed = true;
+        convertFailed = windowReadback_ ? !readWindowPixels(texture, desc, err) : !convert(texture, err);
     };
     if (wgcBridge_) {
         cursorEmbedded_ = false;

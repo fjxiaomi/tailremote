@@ -38,6 +38,32 @@ bool WindowTarget::contains(HWND child) const {
         (child == window_ || IsChild(window_, child));
 }
 
+bool WindowTarget::embeddedSurface(HWND host, HWND surface) const {
+    DWORD pid = 0;
+    if (host == window_ || !contains(host) || !surface || GetParent(surface) != host ||
+        !GetWindowThreadProcessId(surface, &pid) || pid == pid_ || IsWindowEnabled(surface) ||
+        !IsWindowVisible(surface) || !(GetWindowLongPtrW(surface, GWL_STYLE) & WS_CHILD)) return false;
+    // 模拟器经常将一个禁用的跨进程渲染窗口完整铺在输入容器上。只识别覆盖整个
+    // 客户区的表面，普通禁用按钮、局部控件和可交互的跨进程窗口仍然不允许穿透。
+    RECT client{}, child{};
+    if (!GetClientRect(host, &client) || IsRectEmpty(&client) || !GetWindowRect(surface, &child)) return false;
+    POINT origin{};
+    if (!ClientToScreen(host, &origin)) return false;
+    OffsetRect(&client, origin.x, origin.y);
+    return EqualRect(&client, &child);
+}
+
+bool WindowTarget::hasEmbeddedSurface() const {
+    struct Search { const WindowTarget* target; bool found; } search{this, false};
+    if (valid()) EnumChildWindows(window_, [](HWND child, LPARAM data) -> BOOL {
+        auto& s = *reinterpret_cast<Search*>(data);
+        if (IsWindowEnabled(child)) return TRUE;
+        s.found = s.target->embeddedSurface(GetParent(child), child);
+        return !s.found;
+    }, reinterpret_cast<LPARAM>(&search));
+    return search.found;
+}
+
 bool WindowTarget::frame(RECT& bounds) const {
     return valid() && IsWindowVisible(window_) && !IsIconic(window_) &&
         SUCCEEDED(DwmGetWindowAttribute(window_, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds))) &&

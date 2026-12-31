@@ -61,6 +61,52 @@ def desktop_state():
     return foreground, point.x, point.y
 
 
+def check_embedded(cdp, js, session, event, mobile):
+    """对模拟器结构验证真实画面持续变化、坐标还原及输入路由，不能把解码帧数当动画。"""
+    wait_for(lambda: js('document.querySelector("#mode").value === "game"'))
+    if mobile:
+        wait_for(lambda: js('!document.querySelector("#presentation").hidden'))
+        assert js('document.documentElement.scrollWidth <= innerWidth')
+    # 直接读正在显示的图层，连续观察超过六秒，包括一次手动重建 WGC 帧池。
+    def color():
+        return js('''(() => {
+            const layer = document.querySelector('#presentation');
+            const source = layer.hidden ? document.querySelector('video') : layer;
+            const ctx = document.createElement('canvas').getContext('2d');
+            ctx.drawImage(source,0,0,32,18);
+            const [r,g,b] = ctx.getImageData(16,9,1,1).data;
+            return r > b+80 ? 1 : b > r+80 ? -1 : 0;
+        })()''')
+    for period in range(2):
+        last, changes = 0, 0
+        deadline = time.monotonic()+3.3
+        while time.monotonic() < deadline:
+            value = color()
+            if value and last and value != last:
+                changes += 1
+            if value:
+                last = value
+            time.sleep(.075)
+        assert changes >= 6, (period, changes)
+        print('PASS: 屏幕颜色切换次数', changes, flush=True)
+        if period == 0:
+            js('document.querySelector("#refresh").click()')
+    x,y = js('''(() => {const r=document.querySelector('video').getBoundingClientRect();
+        return [r.left+r.width/2, r.top+r.height/2]})()''')
+    if mobile:
+        cdp.call('Input.dispatchTouchEvent', {'type':'touchStart', 'touchPoints':[{'x':x,'y':y}]},session)
+        cdp.call('Input.dispatchTouchEvent', {'type':'touchEnd', 'touchPoints':[]},session)
+    else:
+        for kind, buttons in [('mousePressed',1), ('mouseReleased',0)]:
+            cdp.call('Input.dispatchMouseEvent', {'type':kind,'x':x,'y':y,'button':'left','buttons':buttons,'clickCount':1},session)
+    _,cx,cy = event('render-click ').split()
+    assert abs(int(cx)-659) <= 3 and abs(int(cy)-344) <= 3, (cx,cy)
+    for action, expected in [('keydown','render-down'), ('keyup','render-up')]:
+        js(f"document.querySelector('video').dispatchEvent(new KeyboardEvent('{action}',{{code:'KeyD',key:'d'}}))")
+        event(expected)
+    print('PASS: 嵌入渲染层下的点击和按键', '手机触摸' if mobile else '电脑鼠标', flush=True)
+
+
 def test_apps(build):
     with contextlib.ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
@@ -71,6 +117,16 @@ def test_apps(build):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
+        embedded = '--embedded' in sys.argv
+        mobile = '--mobile' in sys.argv
+        if embedded:
+            assert ctypes.windll.user32.SetWindowPos(int(game), 0, 20, 20, 1321, 756, 0x14)
+            assert ctypes.windll.user32.PostMessageW(int(game), 0x8005, 1, 0)
+            renderer = event('renderer ').split()[1]
+            surface = subprocess.Popen([build/'app-share-fixture.exe', '--surface', str(fixture.pid), renderer],
+                                       stdout=subprocess.PIPE)
+            stack.callback(stop, surface)
+            lines(surface)('surface-ready')
         extra = []
         if '--sdl' in sys.argv:
             sdl = subprocess.Popen([sys.executable, '-B', Path(__file__).with_name('app_sharing_sdl.py')],
@@ -141,6 +197,9 @@ def test_apps(build):
             target = cdp.call('Target.createTarget', {'url':'about:blank'})['targetId']
             session = cdp.call('Target.attachToTarget', {'targetId':target,'flatten':True})['sessionId']
             cdp.call('Page.enable', session_id=session)
+            if mobile:
+                cdp.call('Emulation.setDeviceMetricsOverride', {'width':390,'height':844,'deviceScaleFactor':2,'mobile':True},session)
+                cdp.call('Emulation.setTouchEmulationEnabled', {'enabled':True,'maxTouchPoints':5},session)
             cdp.call('Page.navigate', {'url':url}, session)
             def js(expression):
                 return cdp.evaluate(expression, session, user_gesture=True)
@@ -154,8 +213,18 @@ def test_apps(build):
                 if not info[0].startswith('正在'):
                     raise AssertionError(info)
             actual = wait_for(frame, 25)
-            assert tuple(actual) == size, (actual, size)
+            if size:
+                assert tuple(actual) == size, (actual, size)
+            elif mobile:
+                assert 0 < actual[0] <= 960 and 0 < actual[1] <= 540, actual
             return js, session
+        if embedded:
+            js, sid = launch(urls[1], codes[1], None)
+            check_embedded(cdp, js, sid, event, mobile)
+            js('document.querySelector("#quit").click()')
+            with contextlib.suppress(Exception):
+                cdp.call('Browser.close', timeout=2)
+            return
         edit_js, edit_sid = launch(urls[0], codes[0])
         game_js, game_sid = launch(urls[1], codes[1])
         pixel = '''(() => { const c=document.createElement('canvas').getContext('2d');
@@ -182,6 +251,25 @@ def test_apps(build):
             document.querySelector('#write').click();document.querySelector('#composer input').value='远程';
             document.querySelector('#composer').requestSubmit()''')
         event('text-ok')
+        # 真正检查解码后的画面变化，单看网络帧数无法判断服务端是否只在重发同一张图。
+        def paddle_x():
+            return game_js('''(() => {
+                const v = document.querySelector('video');
+                if (v.readyState < 2 || v.paused) return -1;
+                const canvas = document.createElement('canvas');
+                canvas.width = 640; canvas.height = 1;
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(v,0,295,640,1,0,0,640,1);
+                const px = ctx.getImageData(0,0,640,1).data;
+                for(let i=0; i<640; ++i) if(px[4*i]>180 && px[4*i+1]>180) return i;
+                return -1;
+            })()''')
+        # 回到游戏页面，检查暂停后的播放恢复及用户手动刷新。
+        cdp.call('Page.bringToFront', session_id=game_sid)
+        game_js('document.querySelector("video").pause()')
+        wait_for(lambda: not game_js('document.querySelector("video").paused'), 4)
+        game_js('document.querySelector("#refresh").click()')
+        wait_for(lambda: abs(paddle_x()-40) <= 3, 5)
         game_js('document.querySelector("#mode").value="game"')
         click(game_js, game_sid)
         _, x, y = event('click ').split()
@@ -194,7 +282,9 @@ def test_apps(build):
         edit_js('''document.querySelector('#write').click();document.querySelector('#composer input').value='B';
             document.querySelector('#composer').requestSubmit()''')
         event('concurrent-ok')
-        time.sleep(.25)
+        wait_for(lambda: paddle_x() > 65, 4)
+        print('PASS: 暂停恢复、手动刷新及浏览器实际视频中可见球拍移动', flush=True)
+        time.sleep(.20)
         game_js('window.dispatchEvent(new Event("blur"))')
         assert int(event('stop ').split()[-1]) != 40
         if extra:
