@@ -13,6 +13,10 @@ HWND editor, game, field, local, renderer, surface;
 unsigned localClicks = 0;
 int x = 40;
 bool moving = false;
+// 工作台主界面按最后一次有效移动定位，离开后清空悬停状态，但仍会过滤重复坐标。
+bool workbench = false, pointerInside = false, pointerKnown = false, pressed = false;
+LPARAM pointerPosition = -1;
+bool sidebarActive = false;
 
 // 从真实窗口所在的 UI 线程连续观测本地焦点和光标，只报告是否变化，不记录用户信息。
 struct LocalObserver {
@@ -114,12 +118,45 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
             if (wcscmp(text, L"a远程B") == 0 && moving) std::puts("concurrent-ok");
         }
         break;
+    case WM_MOUSEMOVE:
+        if (workbench && hwnd == game) {
+            if (!pointerInside) {
+                pointerInside = true;
+                // 本机鼠标不在后台窗口上时，模拟系统对跟踪请求异步回送离开事件。
+                PostMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
+            }
+            if (pointerPosition != l) pointerKnown = true;
+            pointerPosition = l;
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        if (hwnd == game) pointerInside = pointerKnown = false;
+        return 0;
+    case WM_APP + 6:
+        // 测试线程以此消息为屏障，确保离开事件确实发生在按下与抬起之间。
+        if (workbench && hwnd == game) {
+            pointerInside = pointerKnown = false;
+            std::puts(pressed ? "pressed-left" : "missed-press");
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (workbench && hwnd == game) {
+            if (pressed && pointerKnown && pointerPosition == l) {
+                // 让浏览器验证工作台自身也能独立刷新，而不只是收到了点击消息。
+                sidebarActive = !sidebarActive;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                std::printf("click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
+            } else std::puts("missed-click");
+            pressed = false;
+        }
+        return 0;
     case WM_LBUTTONDBLCLK:
         if (hwnd == game) std::puts("double");
         return 0;
     case WM_LBUTTONDOWN:
         if (hwnd == local && l == MAKELPARAM(16, 32)) ++localClicks;
-        if (hwnd == game) std::printf("click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
+        if (hwnd == game && workbench) pressed = pointerKnown && pointerPosition == l;
+        else if (hwnd == game) std::printf("click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
         if (hwnd == renderer) std::printf("render-click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
         return 0;
     case WM_RBUTTONDOWN:
@@ -153,6 +190,10 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         FillRect(dc, &rect, fill);
         DeleteObject(fill);
         if (hwnd == game) {
+            if (workbench && sidebarActive) {
+                RECT sidebar{0, 0, rect.right / 6, rect.bottom};
+                FillRect(dc, &sidebar, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+            }
             RECT paddle{x, 290, x+40, 305};
             FillRect(dc, &paddle, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
         }
@@ -217,6 +258,14 @@ int main(int argc, char** argv) {
             WS_POPUP | WS_CLIPCHILDREN, 40, 50, 640, 360, nullptr, nullptr, cls.hInstance, nullptr);
     };
     editor = make(L"TailRemote · Editor");
+    workbench = argc == 2 && std::strcmp(argv[1], "--workbench") == 0;
+    if (workbench) {
+        cls.style = CS_HREDRAW | CS_VREDRAW;
+        cls.lpszClassName = L"Winit Thread Event Target";
+        if (!RegisterClassW(&cls) || !make(L"")) return 9;
+        cls.lpszClassName = L"Window Class";
+        if (!RegisterClassW(&cls)) return 10;
+    }
     game = make(L"TailRemote · Game");
     field = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
         140, 140, 360, 80, editor, nullptr, cls.hInstance, nullptr);
@@ -227,7 +276,7 @@ int main(int argc, char** argv) {
     SetTimer(game, 1, 16, nullptr);
     HANDLE job{};
     HWND layer{}, child{};
-    if (argc == 2 && std::strcmp(argv[1], "--workbench") == 0) {
+    if (workbench) {
         job = CreateJobObjectW(nullptr, nullptr);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;

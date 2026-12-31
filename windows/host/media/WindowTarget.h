@@ -35,6 +35,8 @@ public:
     // 其他进程提供的禁用绘图表面只作命中判断，永远不是输入投递或单独采集的目标。
     bool embeddedSurface(HWND host, HWND surface) const;
     bool hasEmbeddedSurface() const;
+    // 仅识别主窗口所属线程的事件框架，不赋予辅助窗口任何输入或画面权限。
+    bool usesWinit() const;
     // 返回与 WGC 对齐的物理像素外框，不能用含透明缩放边缘的普通窗口矩形替代。
     bool frame(RECT& bounds) const;
 private:

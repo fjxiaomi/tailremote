@@ -7,7 +7,7 @@ namespace tv {
 // 由每个会话单独持有；Input 的互斥锁将投递与断线释放串行化。
 class WindowInput {
 public:
-    explicit WindowInput(std::shared_ptr<WindowTarget> target) : target_(std::move(target)) {}
+    explicit WindowInput(std::shared_ptr<WindowTarget> target) : target_(std::move(target)), winit_(target_->usesWinit()) {}
     static void receive(void* context, UINT count, const INPUT* events);
 private:
     void keyboard(const KEYBDINPUT& key);
@@ -18,6 +18,7 @@ private:
     bool post(HWND dest, UINT message, WPARAM w, LPARAM l) const;
     UINT clickMessage(HWND dest, UINT down, WORD mask, POINT point);
     std::shared_ptr<WindowTarget> target_;
+    const bool winit_; // 仅对工作台主客户区补送指针位置，不改变游戏层和标准控件的消息序列。
     POINT point_{}; // 以视频外框为基准的无符号 16 位比例坐标，不是系统绝对坐标。
     HWND focused_ = nullptr;
     HWND drag_ = nullptr;

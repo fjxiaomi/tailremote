@@ -145,7 +145,25 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
     POINT client = screen;
     if (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL && !ScreenToClient(dest, &client)) return;
     if (mask && !up) msg = clickMessage(dest, msg, mask, client);
-    if (post(dest, msg, MAKEWPARAM(state, event.mouseData), MAKELPARAM(client.x, client.y)) && mask && !up) {
+    const LPARAM location = MAKELPARAM(client.x, client.y);
+    // 目标已隐藏或被对话框禁用时，仍应允许原按键抬起，但不能继续发送移动。
+    const bool moveBeforeButton = mask && (flags & MOUSEEVENTF_MOVE) && (!up || (visible && interactive(dest)));
+    if (moveBeforeButton) {
+        // Winit 过滤相同位置的移动；本地光标在别处时，离开通知又会清掉界面的悬停位置。
+        // 仅对主客户区先补一个相邻像素的移动，再回到按钮精确位置。游戏和普通控件
+        // 仍只收到一次真实移动。连发期间不重复执行窗口树查询，不改变系统指针及焦点。
+        RECT bounds{};
+        const bool prime = winit_ && dest == target_->handle() && GetClientRect(dest, &bounds) &&
+                           bounds.right > 1 && PtInRect(&bounds, client);
+        const WORD before = up ? state | mask : state & ~mask;
+        if (!target_->contains(dest)) return;
+        if (prime) {
+            const LONG adjacent = client.x > 0 ? client.x - 1 : 1;
+            PostMessageW(dest, WM_MOUSEMOVE, before, MAKELPARAM(adjacent, client.y));
+        }
+        if (!PostMessageW(dest, WM_MOUSEMOVE, before, location) && !up) return;
+    } else if (!target_->contains(dest)) return;
+    if (PostMessageW(dest, msg, MAKEWPARAM(state, event.mouseData), location) && mask && !up) {
         buttons_ |= mask;
         focused_ = drag_ = dest;
     }

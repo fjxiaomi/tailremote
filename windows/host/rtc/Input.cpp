@@ -256,6 +256,15 @@ void Input::receiveBinary(const uint8_t* data, size_t len) {
         const auto& b = frame.u.mouse_button;
         if (!tr_input_state_begin_mouse_button(&state_, b.button, b.seq, &kStateOps, this)) return;
         stylus_.leaveProximity();
+        // 窗口模式下按键包已经带有精确坐标。把坐标和按键交给同一次命中测试，
+        // 避免两次跨进程查询之间发生离开事件，或把一次操作拆到不同窗口。
+        if (windowOnly_) {
+            if (tr_input_state_commit_mouse_button(&state_, b.button, b.down, nullptr, nullptr)) {
+                const DWORD button = b.down ? downFlags[b.button] : upFlags[b.button];
+                mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | button, b.x, b.y, buttonData[b.button]);
+            }
+            break;
+        }
         mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             normCoord(tr_wire_u16_to_norm(b.x), bounds_.left, bounds_.right, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN),
             normCoord(tr_wire_u16_to_norm(b.y), bounds_.top, bounds_.bottom, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN));

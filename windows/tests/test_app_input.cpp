@@ -153,15 +153,26 @@ int wmain(int argc, wchar_t** argv) {
         CHECK(line() == "render-click 180 110");
         Control::packet(combined, {5,0,0,4,'K','e','y','D'});
         CHECK(line() == "render-down");
+        // 局部游戏仍然按原路线接收按键，左侧工作台则必须在真实光标离开后仍能重复点击。
+        CHECK(full.target->usesWinit() && !a.target->usesWinit());
+        for (uint8_t seq = 5; seq < 11; seq += 2) {
+            Control::packet(combined, {2,0,0,0,32,0,64,seq,0,0,0});
+            CHECK(PostMessageW(b.window, WM_APP + 6, 0, 0));
+            CHECK(line() == "pressed-left");
+            Control::packet(combined, {3,0,0,0,32,0,64,uint8_t(seq+1),0,0,0});
+            CHECK(line() == "click 80 90");
+        }
+        click(combined, 11);
+        CHECK(line() == "render-click 180 110");
         // 移出工作台后，旧画面失效；只允许释放已经按下的键，不能继续按下或穿透点击。
         CHECK(SetWindowPos(HWND(layer), nullptr, 460, 220, 360, 220, SWP_NOACTIVATE | SWP_NOZORDER));
         CHECK(!full.target->inputGameArea(rect) && !b.target->withHostedGame());
-        click(combined, 5);
+        click(combined, 13);
         Control::packet(combined, {6,0,0,4,'K','e','y','D'});
         CHECK(line() == "render-up");
         Control::packet(combined, {5,0,0,4,'K','e','y','D'});
         full.target->publishGameArea(RECT{});
-        click(combined, 7);
+        click(combined, 15);
         CHECK(line() == "click 320 180");
         CHECK(PostMessageW(HWND(canvas), WM_CLOSE, 0, 0));
         for (int i = 0; i < 100 && full.target->valid(); ++i) Sleep(10);

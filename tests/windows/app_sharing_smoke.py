@@ -91,21 +91,52 @@ def check_embedded(cdp, js, session, event, mobile, hosted=None):
         print('PASS: 屏幕颜色切换次数', changes, flush=True)
         if period == 0:
             js('document.querySelector("#refresh").click()')
-    x,y = js('''(() => {const r=document.querySelector('video').getBoundingClientRect();
-        return [r.left+r.width/2, r.top+r.height/2]})()''')
-    if mobile:
-        cdp.call('Input.dispatchTouchEvent', {'type':'touchStart', 'touchPoints':[{'x':x,'y':y}]},session)
-        cdp.call('Input.dispatchTouchEvent', {'type':'touchEnd', 'touchPoints':[]},session)
-    else:
-        for kind, buttons in [('mousePressed',1), ('mouseReleased',0)]:
-            cdp.call('Input.dispatchMouseEvent', {'type':kind,'x':x,'y':y,'button':'left','buttons':buttons,'clickCount':1},session)
-    _,cx,cy = event('render-click ').split()
-    expected_x, expected_y = (180, 110) if hosted else (659, 344)
-    assert abs(int(cx)-expected_x) <= 3 and abs(int(cy)-expected_y) <= 3, (cx,cy)
-    for action, expected in [('keydown','render-down'), ('keyup','render-up')]:
-        js(f"document.querySelector('video').dispatchEvent(new KeyboardEvent('{action}',{{code:'KeyD',key:'d'}}))")
-        event(expected)
+    def click(fx, fy, prefix, expected_x, expected_y):
+        # 用实际视频矩形换算，触屏竖屏下存在大量上下留白，不能直接拿浏览器宽高定位。
+        left, top, width, height = js("""(() => {
+            const v=document.querySelector('video'), r=v.getBoundingClientRect();
+            const s=Math.min(r.width/v.videoWidth,r.height/v.videoHeight);
+            const w=v.videoWidth*s,h=v.videoHeight*s;
+            return [r.left+(r.width-w)/2,r.top+(r.height-h)/2,w,h];
+        })()""")
+        x, y = left + width*fx, top + height*fy
+        if mobile:
+            cdp.call('Input.dispatchTouchEvent', {'type':'touchStart', 'touchPoints':[{'x':x,'y':y}]},session)
+            time.sleep(.09)
+            cdp.call('Input.dispatchTouchEvent', {'type':'touchEnd', 'touchPoints':[]},session)
+        else:
+            cdp.call('Input.dispatchMouseEvent', {'type':'mouseMoved','x':x,'y':y},session)
+            time.sleep(.06)
+            for kind, buttons in [('mousePressed',1), ('mouseReleased',0)]:
+                cdp.call('Input.dispatchMouseEvent', {'type':kind,'x':x,'y':y,'button':'left','buttons':buttons,'clickCount':1},session)
+                time.sleep(.09)
+        _, cx, cy = event(prefix).split()
+        assert abs(int(cx)-expected_x) <= 3 and abs(int(cy)-expected_y) <= 3, (cx,cy,expected_x,expected_y)
+
+    def press_key(down, up):
+        for action, expected in [('keydown',down), ('keyup',up)]:
+            js(f"document.querySelector('video').dispatchEvent(new KeyboardEvent('{action}',{{code:'KeyD',key:'d'}}))")
+            event(expected)
+
+    click(.5, .5, 'render-click ', *((180, 110) if hosted else (659, 344)))
+    press_key('render-down', 'render-up')
     if hosted:
+        # 先在工作台侧栏同一点连点，再点上方标签，检验键盘也能从游戏切到工作台再切回。
+        def sidebar_active():
+            return js("""(() => {
+                const p = document.querySelector('#presentation');
+                const ctx = document.createElement('canvas').getContext('2d');
+                ctx.drawImage(p.hidden ? document.querySelector('video') : p,0,0,64,36);
+                return ctx.getImageData(5,9,1,1).data[0] > 180;
+            })()""")
+        assert not sidebar_active()
+        for fx, fy, active in [(.08,.25,True), (.08,.25,False), (.56,.14,True)]:
+            click(fx, fy, 'click ', round(fx*1661), round(fy*951))
+            wait_for(lambda: sidebar_active() == active, 4)
+        press_key('start ', 'stop ')
+        click(.5, .5, 'render-click ', 180, 110)
+        press_key('render-down', 'render-up')
+        print('PASS: 工作台侧栏重复点击、标签切换和游戏间的键鼠路由', flush=True)
         # 移动独立层后旧区域应恢复为工作台的蓝色背景；关闭游戏后不再接受新连接。
         layer, canvas = hosted
         assert ctypes.windll.user32.SetWindowPos(layer, 0, 45, 60, 360, 220, 0x14)
@@ -114,7 +145,7 @@ def check_embedded(cdp, js, session, event, mobile, hosted=None):
                 const p = document.querySelector('#presentation');
                 const ctx = document.createElement('canvas').getContext('2d');
                 ctx.drawImage(p.hidden ? document.querySelector('video') : p,0,0,64,36);
-                return [10,45].map(x=>{const [r,g,b]=ctx.getImageData(x,12,1,1).data;return r-b;});
+                return [[6,4],[32,18]].map(([x,y])=>{const [r,g,b]=ctx.getImageData(x,y,1,1).data;return r-b;});
             })()""")
         wait_for(lambda: (v:=sample())[0] > 80 and v[1] < -80)
         assert ctypes.windll.user32.PostMessageW(canvas, 0x10, 0, 0)
@@ -133,6 +164,10 @@ def test_apps(build):
         event = lines(fixture)
         _, editor, game = event('ready ').split()
         hosted = tuple(map(int, event('hosted ').split()[1:])) if workbench else None
+        if hosted:
+            # 使用实际工作台的物理像素尺寸，防止小夹具掩盖视频协商造成的缩放。
+            assert ctypes.windll.user32.SetWindowPos(int(game), 0, 40, 50, 1662, 952, 0x14)
+            assert ctypes.windll.user32.SetWindowPos(hosted[0], 0, 691, 416, 360, 220, 0x14)
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
@@ -238,7 +273,9 @@ def test_apps(build):
                 assert 0 < actual[0] <= 960 and 0 < actual[1] <= 540, actual
             return js, session
         if embedded or workbench:
-            js, sid = launch(urls[1], codes[1], None)
+            js, sid = launch(urls[1], codes[1], (1662, 952) if hosted else None)
+            if hosted:
+                print('PASS: 浏览器实际解码 1662×952 工作台画面', flush=True)
             check_embedded(cdp, js, sid, event, mobile, hosted)
             if hosted:
                 # 允许清理线程结束正在关闭的旧会话，但绝不能再协商到新窗口。

@@ -136,6 +136,21 @@ bool WindowTarget::hasEmbeddedSurface() const {
     return search.found;
 }
 
+bool WindowTarget::usesWinit() const {
+    wchar_t name[64]{};
+    if (!valid() || !GetClassNameW(window_, name, ARRAYSIZE(name)) || wcscmp(name, L"Window Class")) return false;
+    // 主类名过于通用，必须同时确认同一 UI 线程拥有 Winit 的事件窗口。
+    const auto thread = GetWindowThreadProcessId(window_, nullptr);
+    bool found = false;
+    if (thread) EnumThreadWindows(thread, [](HWND hwnd, LPARAM data) -> BOOL {
+        wchar_t cls[64]{};
+        if (!GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) || wcscmp(cls, L"Winit Thread Event Target")) return TRUE;
+        *reinterpret_cast<bool*>(data) = true;
+        return FALSE;
+    }, LPARAM(&found));
+    return found;
+}
+
 bool WindowTarget::frame(RECT& bounds) const {
     return valid() && IsWindowVisible(window_) && !IsIconic(window_) &&
         SUCCEEDED(DwmGetWindowAttribute(window_, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds))) &&

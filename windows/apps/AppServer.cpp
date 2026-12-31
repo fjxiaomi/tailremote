@@ -102,17 +102,20 @@ void Share::connect(Rtc& rtc, const std::string& ip, const http::Request& req, h
     if (sdp.empty() || sdp.find('\0') != std::string::npos) { res.status = 400; return; }
     if (isCurrentProcessSessionLocked()) { res.status = 423; return; }
     Display display{};
-    // 仅对触屏端观看嵌入式渲染窗口启用兼容档。高动态模拟器在手机上优先保障
-    // 持续解码，普通应用和电脑仍沿用原来的画质、帧率及码率上限。
+    // 工作台的细小文字优先保留像素。在同一解码等级下用 30 帧换取更高分辨率，
+    // 触屏端仍保留独立读回和画布播放；不改变模拟器原有的低负载兼容档。
     const bool embedded = target_->hasEmbeddedSurface();
     const bool mobileGame = embedded && doc.root().boolean("touchViewer", false);
     display.windowReadback = mobileGame;
     if (!selectDisplay(display)) { res.status = 410; return; }
     const bool portrait = display.bounds.bottom - display.bounds.top > display.bounds.right - display.bounds.left;
-    const int maxWidth = mobileGame ? (portrait ? 540 : 960) : 0;
-    const int maxHeight = mobileGame ? (portrait ? 960 : 540) : 0;
-    auto session = std::make_unique<Session>(rtc, std::move(display), mobileGame ? 30 : 60,
-                                             mobileGame ? 3000000 : 25000000);
+    const bool workbench = target_->gameLayer() || target_->usesWinit();
+    const int longSide = mobileGame ? (workbench ? 1920 : 960) : 0;
+    const int shortSide = mobileGame ? (workbench ? 1080 : 540) : 0;
+    const int maxWidth = portrait ? shortSide : longSide;
+    const int maxHeight = portrait ? longSide : shortSide;
+    const int bitrate = mobileGame ? (workbench ? 12000000 : 3000000) : 25000000;
+    auto session = std::make_unique<Session>(rtc, std::move(display), workbench || mobileGame ? 30 : 60, bitrate);
     std::string answer, error;
     // 客户端不能指定显示器、窗口、输入后端或请求系统音频。仅对当前绑定地址发布 ICE 候选。
     if (!session->valid() || !session->answer(sdp, {ip}, false, answer, error, "H264", "", true, 0, maxWidth, maxHeight)) {
@@ -234,6 +237,8 @@ int AppServer::run(const std::string& ip, int port, const std::atomic_bool& stop
     });
     server.Get("/app/{id}", [](const auto&, auto& res) { asset(res, 201, "text/html; charset=utf-8"); });
     server.Get("/viewer.js", [](const auto&, auto& res) { asset(res, 202, "text/javascript; charset=utf-8"); });
+    server.Get("/codec.js", [](const auto&, auto& res) { asset(res, 206, "text/javascript; charset=utf-8"); });
+    server.Get("/rtc-stats.js", [](const auto&, auto& res) { asset(res, 207, "text/javascript; charset=utf-8"); });
     server.Get("/input-sender.js", [](const auto&, auto& res) { asset(res, 203, "text/javascript; charset=utf-8"); });
     server.Get("/presentation-watchdog.js", [](const auto&, auto& res) { asset(res, 205, "text/javascript; charset=utf-8"); });
     server.Get("/viewer.css", [](const auto&, auto& res) { asset(res, 204, "text/css; charset=utf-8"); });

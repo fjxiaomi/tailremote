@@ -1,3 +1,4 @@
+import { setViewerOffer } from './codec.js';
 import { inputSender } from './input-sender.js';
 import { createPresentationWatchdog } from './presentation-watchdog.js';
 
@@ -206,7 +207,9 @@ $('login').onsubmit = async e => {
   };
   try {
     pc.addTransceiver('video', { direction: 'recvonly' });
-    await pc.setLocalDescription(await pc.createOffer());
+    // 默认 H.264 等级可能只够 720p30。复用解码能力探测，只有浏览器支持且播放流畅
+    // 才协商高清等级。授权前不查询窗口尺寸，主机按真实窗口大小和最终协商上限编码。
+    await setViewerOffer(pc, { pixelWidth: 1920, pixelHeight: 1080 }, touchViewer ? 30 : 60, 'H264', false, 30);
     if (s !== current) return;
     const body = JSON.stringify({ touchViewer, code: $('code').value, sdp: pc.localDescription.sdp });
     $('code').value = '';
