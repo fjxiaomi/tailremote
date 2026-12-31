@@ -1,6 +1,8 @@
 #include "AppServer.h"
 #include "Launcher.h"
 #include "LauncherView.h"
+#include "ProtectedFs.h"
+#include <shellapi.h>
 #include <commctrl.h>
 #include <roapi.h>
 #include <algorithm>
@@ -28,6 +30,8 @@ class Launcher {
     LauncherView view_;
     std::vector<Candidate> candidates_;
     std::shared_ptr<WindowTarget> selectedTarget_;
+    // 失败原因随当前选择保留，防止点击添加时把权限不足误报为尚未选中窗口。
+    WindowTarget::BindError bindError_ = WindowTarget::BindError::None;
     std::vector<std::string> addresses_;
     std::wstring baseUrl_;
     std::thread worker_;
@@ -55,8 +59,21 @@ class Launcher {
         return TRUE;
     }
 
+    void updateSelectionControls() {
+        const bool idle = !worker_.joinable();
+        const bool admin = idle && bindError_ == WindowTarget::BindError::NeedsAdministrator;
+        const bool editable = idle && bindError_ == WindowTarget::BindError::None;
+        for (int id : {IDC_ALIAS, IDC_CODE, IDC_ADD}) EnableWindow(control(id), editable);
+        // 管理员入口不是默认添加按钮，按回车或选择窗口都不会申请提升。
+        EnableWindow(control(IDC_OPEN_ADMIN), admin);
+        ShowWindow(control(IDC_OPEN_ADMIN), admin ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(control(IDC_ADD), admin ? SW_HIDE : SW_SHOWNA);
+    }
+
     void refresh() {
         selectedTarget_.reset();
+        bindError_ = WindowTarget::BindError::None;
+        updateSelectionControls();
         candidates_.clear();
         HWND windows = control(IDC_WINDOWS);
         SendMessageW(windows, CB_RESETCONTENT, 0, 0);
@@ -108,8 +125,8 @@ class Launcher {
     }
 
     void setEditing(bool enabled) {
-        for (int id : {IDC_WINDOWS, IDC_RESCAN, IDC_ALIAS, IDC_CODE, IDC_ADD, IDC_ADDRESS, IDC_PORT})
-            EnableWindow(control(id), enabled);
+        for (int id : {IDC_WINDOWS, IDC_RESCAN, IDC_ADDRESS, IDC_PORT}) EnableWindow(control(id), enabled);
+        updateSelectionControls();
         SetDlgItemTextW(dialog_, IDC_TOGGLE, enabled ? L"开始共享" : L"停止共享");
         SetDlgItemTextW(dialog_, IDC_FINGERPRINT, L"");
         updateLink();
@@ -119,19 +136,57 @@ class Launcher {
     void chooseWindow() {
         selectedTarget_.reset();
         SetDlgItemTextW(dialog_, IDC_CODE, L"");
+        bindError_ = WindowTarget::BindError::None;
         const auto index = SendMessageW(control(IDC_WINDOWS), CB_GETCURSEL, 0, 0);
-        if (index <= 0 || size_t(index) > candidates_.size()) return notice(L"请先从列表中选择应用窗口。", true);
-        const auto& candidate = candidates_[index - 1];
-        auto target = WindowTarget::bind(candidate.handle);
-        DWORD pid = 0;
-        if (!target || !GetWindowThreadProcessId(candidate.handle, &pid) || pid != candidate.pid)
-            return notice(L"窗口已变化、已最小化或无权限。请刷新后重新选择。", true);
-        selectedTarget_ = std::move(target);
+        if (index > 0 && size_t(index) <= candidates_.size()) {
+            const auto& candidate = candidates_[index - 1];
+            DWORD pid = 0;
+            if (!GetWindowThreadProcessId(candidate.handle, &pid) || pid != candidate.pid) {
+                bindError_ = WindowTarget::BindError::Unavailable;
+            } else {
+                selectedTarget_ = WindowTarget::bind(candidate.handle, &bindError_);
+                if (!GetWindowThreadProcessId(candidate.handle, &pid) || pid != candidate.pid) {
+                    selectedTarget_.reset();
+                    bindError_ = WindowTarget::BindError::Unavailable;
+                }
+            }
+        }
+        updateSelectionControls();
+        if (!selectedTarget_) return notice(wide(bindErrorMessage(bindError_)).c_str(), true);
         notice(L"请输入该窗口的授权码，然后点击“添加到列表”。");
     }
 
+    // 仅响应本机面板的明确点击。另开空白实例，用户重新选择并授权，不传入目标、授权码或监听参数。
+    void openAdminPanel() {
+        if (bindError_ != WindowTarget::BindError::NeedsAdministrator || worker_.joinable() ||
+            fs::isCurrentProcessElevated()) return;
+        const int answer = MessageBoxW(dialog_,
+            L"建议优先以普通权限运行目标应用。若确需共享管理员窗口，请仅授权给可信人员。\n\n"
+            L"是否通过 Windows 权限确认打开新的管理员面板？新面板不会自动共享，请重新选择窗口并设置授权码。",
+            L"TailRemote Apps · 管理员权限", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
+        if (answer != IDYES) return;
+        std::wstring path(32768, L'\0');
+        const DWORD length = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+        if (!length || length >= path.size()) return notice(L"未能确定本程序路径，请手动以管理员身份打开。", true);
+        path.resize(length);
+        const auto dir = fs::parentPath(path);
+        SHELLEXECUTEINFOW info{sizeof(info)};
+        info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.hwnd = dialog_;
+        info.lpVerb = L"runas";
+        info.lpFile = path.c_str();
+        info.lpDirectory = dir.c_str();
+        info.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&info)) {
+            return notice(GetLastError() == ERROR_CANCELLED ? L"已取消管理员授权，未共享该窗口。" :
+                          L"无法打开管理员面板。请检查 Windows 权限设置。", true);
+        }
+        if (!server_.size()) EndDialog(dialog_, 0);
+        else notice(L"已请求打开管理员面板。当前列表已保留，请勿在两个面板使用同一监听端口。");
+    }
+
     void add() {
-        if (!selectedTarget_) return notice(L"请先选择可共享的应用窗口。", true);
+        if (!selectedTarget_) return notice(wide(bindErrorMessage(bindError_)).c_str(), true);
         RECT bounds{};
         wchar_t title[512]{};
         if (!selectedTarget_->frame(bounds) || !GetWindowTextW(selectedTarget_->handle(), title, ARRAYSIZE(title)))
@@ -230,6 +285,7 @@ class Launcher {
     INT_PTR handle(UINT msg, WPARAM w, LPARAM l) {
         if (auto handled = view_.handle(msg, w, l)) return handled;
         if (msg == WM_INITDIALOG) {
+            if (fs::isCurrentProcessElevated()) SetWindowTextW(dialog_, L"TailRemote Apps  ·  管理员");
             HICON icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101));
             SendMessageW(dialog_, WM_SETICON, ICON_BIG, LPARAM(icon));
             SetDlgItemInt(dialog_, IDC_PORT, 7450, FALSE);
@@ -270,6 +326,7 @@ class Launcher {
             notice(L"正在停止共享…");
         } else if (!worker_.joinable()) {
             if (id == IDC_RESCAN) refresh();
+            else if (id == IDC_OPEN_ADMIN && HWND(l) == control(IDC_OPEN_ADMIN)) openAdminPanel();
             else if (id == IDC_ADD) add();
             else if (id == IDC_REMOVE) { remove(size_t(selected())); suggestAlias(); updateLink(); notice(L"已移除所选窗口。"); }
             else if (id == IDC_TOGGLE) start();
@@ -300,6 +357,10 @@ public:
 int showLauncher() {
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&controls);
-    return Launcher{}.show();
+    // ShellExecuteEx 使用 UI 线程的单线程单元；后台共享仍在独立多线程单元运行。
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const int result = Launcher{}.show();
+    if (SUCCEEDED(hr)) CoUninitialize();
+    return result;
 }
 }

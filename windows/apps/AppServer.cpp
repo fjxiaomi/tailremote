@@ -20,6 +20,22 @@ void asset(http::Response& res, int id, const char* type) {
 }
 }
 
+const char* bindErrorMessage(WindowTarget::BindError error) {
+    using Error = WindowTarget::BindError;
+    switch (error) {
+    case Error::NeedsAdministrator:
+        return "目标以管理员身份运行。请用普通权限打开目标，或以管理员身份打开 TailRemote Apps。";
+    case Error::AccessDenied:
+        return "Windows 拒绝访问此窗口。请检查应用权限或保护设置。";
+    case Error::NoFrame:
+        return "无法获取窗口画面尺寸。请还原窗口并刷新后重新选择。";
+    case Error::Unavailable:
+        return "窗口已变化、已关闭或最小化。请还原窗口并刷新后重新选择。";
+    default:
+        return "请先选择可共享的应用窗口。";
+    }
+}
+
 bool Share::setCode(std::string_view code) {
     return code.size() >= 8 && code.size() <= 128 && setCustomDirectCode(credential_, code);
 }

@@ -7,7 +7,9 @@ namespace tv {
 // 一次本地授权只对应一个顶层窗口实例，窗口销毁后禁止自动跟随同名程序或复用的句柄。
 class WindowTarget final {
 public:
-    static std::shared_ptr<WindowTarget> bind(HWND window);
+    // 只有确认目标以管理员权限运行、当前进程未提升且 Windows 拒绝访问时，才提示权限不匹配。
+    enum class BindError { None, Unavailable, AccessDenied, NeedsAdministrator, NoFrame };
+    static std::shared_ptr<WindowTarget> bind(HWND window, BindError* error = nullptr);
     ~WindowTarget();
     WindowTarget(const WindowTarget&) = delete;
     WindowTarget& operator=(const WindowTarget&) = delete;

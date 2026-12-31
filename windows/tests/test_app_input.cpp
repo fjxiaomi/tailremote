@@ -105,7 +105,12 @@ int wmain(int argc, wchar_t** argv) {
     const auto a = create(editor), b = create(game);
     CHECK(a.target && b.target && a.target->valid() && b.target->valid());
     CHECK(!a.target->contains(b.window) && !b.target->contains(a.window));
-    CHECK(!WindowTarget::bind(GetDesktopWindow()));
+    // 句柄不再有效不能误报为需要提升；重新成功绑定时必须清空旧错误。
+    auto binding = WindowTarget::BindError::NeedsAdministrator;
+    CHECK(!WindowTarget::bind(GetDesktopWindow(), &binding));
+    CHECK(binding == WindowTarget::BindError::Unavailable);
+    CHECK(WindowTarget::bind(a.window, &binding));
+    CHECK(binding == WindowTarget::BindError::None);
     const HWND field = FindWindowExW(a.window, nullptr, L"Edit", nullptr);
     CHECK(field && a.target->contains(field) && !WindowTarget::bind(field));
     Session editorSession(rtc, a, 60, 4000000), gameSession(rtc, b, 60, 4000000);

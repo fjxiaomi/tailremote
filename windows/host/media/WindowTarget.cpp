@@ -3,20 +3,59 @@
 #include <objbase.h>
 
 namespace tv {
-std::shared_ptr<WindowTarget> WindowTarget::bind(HWND window) {
+namespace {
+// 仅读取进程的提升状态，不改变权限，也不把受保护进程一概判为可通过管理员模式共享。
+bool queryElevation(HANDLE process, bool& elevated) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION info{};
+    DWORD bytes = 0;
+    const bool ok = GetTokenInformation(token, TokenElevation, &info, sizeof(info), &bytes) != FALSE;
+    CloseHandle(token);
+    if (ok) elevated = info.TokenIsElevated != 0;
+    return ok;
+}
+
+WindowTarget::BindError accessError(DWORD pid, DWORD reason) {
+    using Error = WindowTarget::BindError;
+    if (reason != ERROR_ACCESS_DENIED) return Error::Unavailable;
+    bool elevated = false;
+    if (!queryElevation(GetCurrentProcess(), elevated) || elevated) return Error::AccessDenied;
+    HANDLE target = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!target) return Error::AccessDenied;
+    const bool higher = queryElevation(target, elevated) && elevated;
+    CloseHandle(target);
+    return higher ? Error::NeedsAdministrator : Error::AccessDenied;
+}
+}
+
+std::shared_ptr<WindowTarget> WindowTarget::bind(HWND window, BindError* error) {
+    if (error) *error = BindError::Unavailable;
     DWORD pid = 0;
     if (!window || !GetWindowThreadProcessId(window, &pid) || pid == GetCurrentProcessId() ||
         window == GetDesktopWindow() || window == GetShellWindow() || GetAncestor(window, GA_ROOT) != window ||
         !IsWindowVisible(window) || IsIconic(window)) return {};
     HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
-    if (!process) return {};
+    if (!process) {
+        if (error) *error = accessError(pid, GetLastError());
+        return {};
+    }
     auto target = std::shared_ptr<WindowTarget>(new WindowTarget(window, pid, process));
     GUID id{};
     wchar_t name[40]{};
     if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, 40)) return {};
     target->marker_ = std::wstring(L"TailRemote.Window.") + name;
     RECT bounds{};
-    if (!SetPropW(window, target->marker_.c_str(), HANDLE(1)) || !target->frame(bounds)) return {};
+    // 不能用仅校验 PID 的方式绕过窗口标记。拒绝标记时也不能建立可控会话。
+    if (!SetPropW(window, target->marker_.c_str(), HANDLE(1))) {
+        if (error) *error = accessError(pid, GetLastError());
+        return {};
+    }
+    if (!target->frame(bounds)) {
+        if (error && target->valid() && !IsIconic(window) && IsWindowVisible(window)) *error = BindError::NoFrame;
+        return {};
+    }
+    if (error) *error = BindError::None;
     return target;
 }
 

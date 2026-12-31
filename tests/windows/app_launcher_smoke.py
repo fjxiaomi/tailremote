@@ -23,7 +23,7 @@ user.IsWindowEnabled.argtypes = [w.HWND]
 user.IsWindowVisible.argtypes = [w.HWND]
 user.GetWindowRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
 user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
-WINDOWS, REFRESH, ALIAS, CODE, ADD, SHARES, REMOVE, ADDRESS, PORT, TOGGLE, LINK, COPY, NOTICE, PIN = range(1001, 1015)
+WINDOWS, REFRESH, ALIAS, CODE, ADD, SHARES, REMOVE, ADDRESS, PORT, TOGGLE, LINK, COPY, NOTICE, PIN, OPEN_ADMIN = range(1001, 1016)
 
 
 def launch_test(build, exe):
@@ -31,7 +31,7 @@ def launch_test(build, exe):
         fixture = subprocess.Popen([build / 'app-share-fixture.exe'], stdout=subprocess.PIPE,
                                    creationflags=subprocess.CREATE_NO_WINDOW)
         stack.callback(stop, fixture)
-        lines(fixture)('ready ')
+        _, editor, _ = lines(fixture)('ready ').split()
         # 模拟从资源管理器打开，不能依赖工作目录、外部 Web 文件或终端输入。
         host = subprocess.Popen([exe], stdin=subprocess.DEVNULL, cwd=build.parent,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
@@ -106,8 +106,20 @@ def launch_test(build, exe):
         assert bounds(ADDRESS).right < bounds(PORT).left
         assert bounds(ADDRESS).top <= bounds(PORT).top < bounds(PORT).bottom <= bounds(ADDRESS).bottom
         assert bounds(TOGGLE).bottom < bounds(WINDOWS).top
+        # 模拟选择列表中已失效的窗口；不得提示管理员权限或在此时接受授权码。
+        assert not user.IsWindowVisible(control(OPEN_ADMIN))
+        user.ShowWindow(w.HWND(int(editor)), 0)
+        try:
+            choose('Editor')
+            assert not user.IsWindowEnabled(control(CODE)) and not user.IsWindowEnabled(control(ADD))
+            assert not user.IsWindowVisible(control(OPEN_ADMIN)) and '刷新' in read(NOTICE)
+            user.SendMessageW(dialog, 0x0111, ADD, control(ADD))
+            assert '刷新' in read(NOTICE) and send(SHARES, 0x018B) == 0
+        finally:
+            user.ShowWindow(w.HWND(int(editor)), 4)
         press(REFRESH)
         choose('Editor')
+        assert user.IsWindowEnabled(control(CODE)) and not user.IsWindowVisible(control(OPEN_ADMIN))
         write(CODE, 'bad')
         press(ADD)
         assert '8' in read(NOTICE) and send(SHARES, 0x018B) == 0

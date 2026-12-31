@@ -15,6 +15,7 @@
 #define IDC_COPYLINK 1012
 #define IDC_NOTICE 1013
 #define IDC_FINGERPRINT 1014
+#define IDC_OPEN_ADMIN 1015
 
 #ifndef RC_INVOKED
 namespace tv::apps {

@@ -5,6 +5,9 @@
 #include <mutex>
 
 namespace tv::apps {
+// 控制台和图形面板必须使用相同的窗口绑定失败原因。
+const char* bindErrorMessage(WindowTarget::BindError error);
+
 // 每个别名拥有独立的校验值、限速计数和控制权。启动完成后不可重新绑定目标。
 class Share {
 public:

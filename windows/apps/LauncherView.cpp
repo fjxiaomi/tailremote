@@ -20,7 +20,7 @@ constexpr COLORREF rgb(UINT32 c) { return RGB(c >> 16, (c >> 8) & 255, c & 255);
 struct Field { int id, x, y, w; };
 constexpr Field edits[] = {{IDC_ALIAS,46,242,144}, {IDC_CODE,204,242,212}, {IDC_PORT,322,462,94},
                            {IDC_LINK,476,424,286}, {IDC_FINGERPRINT,476,501,398}};
-constexpr int actions[] = {IDC_RESCAN, IDC_ADD, IDC_REMOVE, IDC_TOGGLE, IDC_COPYLINK};
+constexpr int actions[] = {IDC_RESCAN, IDC_ADD, IDC_REMOVE, IDC_TOGGLE, IDC_COPYLINK, IDC_OPEN_ADMIN};
 bool combo(int id) { return id == IDC_WINDOWS || id == IDC_ADDRESS; }
 std::wstring caption(HWND window) {
     std::wstring text(GetWindowTextLengthW(window) + 1, L'\0');
@@ -94,7 +94,7 @@ void LauncherView::layout(UINT dpi, const RECT* suggested) {
     const HFONT old = font_, oldSmall = smallFont_;
     font_ = makeFont(14);
     smallFont_ = makeFont(13);
-    for (int id = IDC_WINDOWS; id <= IDC_FINGERPRINT; ++id) {
+    for (int id = IDC_WINDOWS; id <= IDC_OPEN_ADMIN; ++id) {
         const auto f = id == IDC_NOTICE || id == IDC_FINGERPRINT || id == IDC_LINK ? smallFont_ : font_;
         SendMessageW(control(id), WM_SETFONT, WPARAM(f), FALSE);
     }
@@ -106,6 +106,7 @@ void LauncherView::layout(UINT dpi, const RECT* suggested) {
     place(IDC_TOGGLE, 754, 21, 142, 42);
     place(IDC_RESCAN, 344, 99, 72, 32);
     place(IDC_ADD, 46, 302, 370, 41);
+    place(IDC_OPEN_ADMIN, 46, 302, 370, 41);
     place(IDC_REMOVE, 800, 99, 74, 32);
     place(IDC_COPYLINK, 772, 424, 102, 40);
     place(IDC_NOTICE, 48, 580, 715, 24);
@@ -372,7 +373,7 @@ void LauncherView::drawControl(HWND child, HDC dc) {
         const bool stop = id == IDC_TOGGLE && phase_ != Phase::Idle;
         const bool primary = (id == IDC_TOGGLE && !stop) || (id == IDC_ADD && !count_) || id == IDC_COPYLINK;
         const bool textOnly = id == IDC_REMOVE || id == IDC_RESCAN;
-        const auto glyph = id == IDC_RESCAN ? Icon::Refresh : id == IDC_ADD ? Icon::Plus :
+        const auto glyph = id == IDC_OPEN_ADMIN ? Icon::Shield : id == IDC_RESCAN ? Icon::Refresh : id == IDC_ADD ? Icon::Plus :
                            id == IDC_REMOVE ? Icon::Trash : id == IDC_COPYLINK ? Icon::Copy : stop ? Icon::Stop : Icon::Play;
         UINT32 fill = white, text = blueDeep;
         if (!enabled) {

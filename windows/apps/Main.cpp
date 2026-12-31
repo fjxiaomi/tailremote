@@ -85,8 +85,9 @@ int serve(int argc, char** argv) {
             const auto id = value.substr(0, pos);
             const auto window = reinterpret_cast<HWND>(handle);
             // 输入密码期间句柄可能被复用，先固定窗口实例再展示标题并授权。
-            auto target = tv::WindowTarget::bind(window);
-            if (!target) { std::fprintf(stderr, "窗口不可共享，请重新运行 --list 查看可用句柄。\n"); return 2; }
+            tv::WindowTarget::BindError error{};
+            auto target = tv::WindowTarget::bind(window, &error);
+            if (!target) { std::fprintf(stderr, "%s\n", tv::apps::bindErrorMessage(error)); return 2; }
             listWindow(window, 0);
             std::fflush(stdout);
             std::fprintf(stderr, "[%s] 请输入授权码（8 至 128 个 UTF-8 字节）：", id.c_str());
