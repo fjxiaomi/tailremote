@@ -296,6 +296,10 @@ if(TAILREMOTE_BUILD_TESTS)
   set(Python3_FIND_STRATEGY LOCATION)
   set(Python3_FIND_REGISTRY NEVER)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME test_app_auth COMMAND ${Python3_EXECUTABLE} -B -X utf8
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tests/windows/app_sharing_smoke.py"
+    $<TARGET_FILE_DIR:TailRemote.Apps> --auth-only)
+  set_tests_properties(test_app_auth PROPERTIES TIMEOUT 60)
   if(MSVC)
     add_test(NAME test_app_binary COMMAND ${Python3_EXECUTABLE}
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_app_binary.py" "${CMAKE_LINKER}" $<TARGET_FILE:TailRemote.Apps>)

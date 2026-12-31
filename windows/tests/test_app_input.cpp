@@ -111,6 +111,11 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(line() == "click 320 180");
     Control::packet(gameSession, {5,0,0,4,'K','e','y','D'});
     CHECK(line() == "start 40");
+    // 游戏仍持续移动时，另一个会话和本地对照窗口应能各自处理不同输入。
+    CHECK(PostMessageW(b.window, WM_APP + 4, 0, 0));
+    CHECK(line() == "local-ok");
+    Control::packet(editorSession, {7,1,0,'B'});
+    CHECK(line() == "concurrent-ok");
     Sleep(120);
     Control::close(gameSession);
     auto released = line();
@@ -119,6 +124,25 @@ int wmain(int argc, wchar_t** argv) {
     Session next(rtc, b, 60, 4000000);
     Control::firstFrame(next);
     click(next, 3);
+    CHECK(line() == "click 400 240");
+    click(next, 5);
+    CHECK(line() == "double");
+    // 左右 Shift 需独立跟踪：先释放左键，右键仍修饰本次鼠标点击。
+    Control::packet(next, {5,0,0,9,'S','h','i','f','t','L','e','f','t'});
+    Control::packet(next, {5,0,0,10,'S','h','i','f','t','R','i','g','h','t'});
+    Control::packet(next, {6,0,0,9,'S','h','i','f','t','L','e','f','t'});
+    Control::packet(next, {2,0,2,0,128,0,128,7,0,0,0});
+    Control::packet(next, {3,0,2,0,128,0,128,8,0,0,0});
+    CHECK(line() == "right-shift");
+    Control::packet(next, {6,0,0,10,'S','h','i','f','t','R','i','g','h','t'});
+    CHECK(PostMessageW(b.window, WM_APP + 3, FALSE, 0));
+    CHECK(line() == "disabled");
+    click(next, 9);
+    Control::packet(next, {5,0,0,4,'K','e','y','D'});
+    Control::packet(next, {6,0,0,4,'K','e','y','D'});
+    CHECK(PostMessageW(b.window, WM_APP + 3, TRUE, 0));
+    CHECK(line() == "enabled");
+    click(next, 11);
     CHECK(line() == "click 400 240");
     CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0));
     for (int i = 0; i < 100 && a.target->valid(); ++i) Sleep(10);

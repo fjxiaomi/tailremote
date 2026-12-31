@@ -105,9 +105,12 @@ def test_apps(build):
                 body = json.dumps({'code':code,'sdp':'invalid','displayID':'desktop'}) if method == 'POST' else None
                 conn.request(method, path, body, {'Content-Type':'application/json', **(headers or {})})
                 response = conn.getresponse()
-                assert response.status == status, (path, status, response.status)
+                acceptable = (status,) if isinstance(status, int) else status
+                assert response.status in acceptable, (path, status, response.status)
                 data = response.read()
                 assert all(secret.encode() not in data for secret in codes)
+                assert 'Set-Cookie' not in response.headers
+                return response.status
         request('/app/game/offer', 403)
         request('/app/editor/offer', 403, code=codes[1])
         request('/app/unknown/offer', 403)
@@ -116,6 +119,18 @@ def test_apps(build):
         for path in ('/api/offer','/api/clipboard','/api/files/upload','/api/displays','/api/sessions/x/display'):
             request(path, 404)
         print('PASS: TLS、跨应用授权、来源和桌面接口限制', flush=True)
+        if '--auth-only' in sys.argv:
+            # 仅验证真实 HTTPS 端口的授权边界，不发送有效 SDP、不启动采集。已锁屏必须拒绝会话。
+            # 解锁后的正确凭据应通过授权并在解析无效 SDP 时失败，而不是误报密码错误。
+            expected = request('/app/editor/offer', (400, 423))
+            request('/app/game/offer', expected, code=codes[1])
+            for _ in range(8):
+                request('/app/editor/offer', 403, code=codes[1])
+            request('/app/editor/offer', 429)
+            request('/app/game/offer', expected, code=codes[1])
+            request('/app/game/session', 403, 'DELETE', headers={'X-App-Lease':'wrong'})
+            print(f'PASS: 各应用独立授权、失败限速及无会话时拒绝撤销，协商返回 {expected}', flush=True)
+            return
         chrome, endpoint = launch_chrome(find_chrome(), tmp, extra_flags=[
             '--ignore-certificate-errors-spki-list='+pin, '--disable-background-timer-throttling',
             '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'])
@@ -173,6 +188,12 @@ def test_apps(build):
         assert abs(int(x)-320) <= 1 and abs(int(y)-180) <= 1
         game_js('document.querySelector("video").dispatchEvent(new KeyboardEvent("keydown",{code:"KeyD",key:"d"}))')
         event('start 40')
+        # 不向系统注入任何事件。游戏持续按键时，要求本地对照控件及另一个浏览器会话同时响应。
+        assert ctypes.windll.user32.PostMessageW(int(game), 0x8004, 0, 0)
+        event('local-ok')
+        edit_js('''document.querySelector('#write').click();document.querySelector('#composer input').value='B';
+            document.querySelector('#composer').requestSubmit()''')
+        event('concurrent-ok')
         time.sleep(.25)
         game_js('window.dispatchEvent(new Event("blur"))')
         assert int(event('stop ').split()[-1]) != 40

@@ -1,4 +1,5 @@
 #include "WindowInput.h"
+#include <cstdlib>
 
 namespace tv {
 void WindowInput::receive(void* context, UINT count, const INPUT* events) {
@@ -7,6 +8,17 @@ void WindowInput::receive(void* context, UINT count, const INPUT* events) {
         if (events[i].type == INPUT_MOUSE) self.mouse(events[i].mi);
         if (events[i].type == INPUT_KEYBOARD) self.keyboard(events[i].ki);
     }
+}
+
+// 被模态对话框禁用或隐藏的控件不能接受新操作。已按下的键和按钮仍需向原目标释放。
+bool WindowInput::interactive(HWND dest) const {
+    if (!target_->contains(dest) || IsIconic(target_->handle()) || !IsWindowVisible(dest)) return false;
+    for (int depth = 0; dest && depth < 32; ++depth) {
+        if (!IsWindowEnabled(dest)) return false;
+        if (dest == target_->handle()) return true;
+        dest = GetParent(dest);
+    }
+    return false;
 }
 
 bool WindowInput::post(HWND dest, UINT message, WPARAM w, LPARAM l) const {
@@ -20,7 +32,7 @@ HWND WindowInput::hit(POINT screen) const {
         POINT client = screen;
         RECT bounds{};
         if (!ScreenToClient(parent, &client) || !GetClientRect(parent, &bounds) || !PtInRect(&bounds, client)) return nullptr;
-        HWND child = ChildWindowFromPointEx(parent, client, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
+        HWND child = ChildWindowFromPointEx(parent, client, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
         if (child == parent) return parent;
         if (!target_->contains(child)) return nullptr;
         parent = child;
@@ -39,21 +51,46 @@ HWND WindowInput::keyboardTarget() const {
 
 void WindowInput::keyboard(const KEYBDINPUT& key) {
     const bool up = (key.dwFlags & KEYEVENTF_KEYUP) != 0;
-    if (!up && (IsIconic(target_->handle()) || !IsWindowVisible(target_->handle()))) return;
     if (key.dwFlags & KEYEVENTF_UNICODE) {
-        if (!up) post(keyboardTarget(), WM_CHAR, key.wScan, 1);
+        if (up) return;
+        HWND dest = keyboardTarget();
+        if (interactive(dest)) post(dest, WM_CHAR, key.wScan, 1);
         return;
     }
     const bool extended = (key.dwFlags & KEYEVENTF_EXTENDEDKEY) != 0;
     const UINT vk = key.wVk ? key.wVk : MapVirtualKeyW(key.wScan | (extended ? 0xe000 : 0), MAPVK_VSC_TO_VK);
-    if (!vk || vk >= held_.size() || vk == VK_LWIN || vk == VK_RWIN || vk == VK_APPS || vk == VK_MENU) return;
-    HWND& held = held_[vk];
+    if (!vk || vk > 255 || key.wScan > 127 || vk == VK_LWIN || vk == VK_RWIN || vk == VK_APPS || vk == VK_MENU) return;
+    const UINT slot = key.wVk ? 256 + vk : key.wScan | (extended ? 0x80u : 0u);
+    HWND& held = held_[slot];
     if (up && !held) return;
     HWND dest = held ? held : keyboardTarget();
+    if (!up && !interactive(dest)) return;
     const LPARAM bits = 1 | (LPARAM(key.wScan) << 16) | (extended ? 1 << 24 : 0) |
                         (held ? 1 << 30 : 0) | (up ? 0x80000000u : 0);
     const bool sent = post(dest, up ? WM_KEYUP : WM_KEYDOWN, vk, bits);
     if (up || sent) held = up ? nullptr : dest;
+}
+
+// 仅模拟注册了 CS_DBLCLKS 的控件所期望的第二次按下，不改变全局双击设置。
+UINT WindowInput::clickMessage(HWND dest, UINT down, WORD mask, POINT point) {
+    const ULONGLONG now = GetTickCount64();
+    const bool paired = lastClick_.window == dest && lastClick_.button == mask &&
+        now - lastClick_.time <= GetDoubleClickTime() &&
+        std::abs(point.x - lastClick_.position.x) <= GetSystemMetrics(SM_CXDOUBLECLK) / 2 &&
+        std::abs(point.y - lastClick_.position.y) <= GetSystemMetrics(SM_CYDOUBLECLK) / 2 &&
+        (GetClassLongPtrW(dest, GCL_STYLE) & CS_DBLCLKS);
+    if (!paired) {
+        lastClick_ = {dest, mask, point, now};
+        return down;
+    }
+    lastClick_ = {};
+    switch (down) {
+    case WM_LBUTTONDOWN: return WM_LBUTTONDBLCLK;
+    case WM_RBUTTONDOWN: return WM_RBUTTONDBLCLK;
+    case WM_MBUTTONDOWN: return WM_MBUTTONDBLCLK;
+    case WM_XBUTTONDOWN: return WM_XBUTTONDBLCLK;
+    default: return down;
+    }
 }
 
 void WindowInput::mouse(const MOUSEINPUT& event) {
@@ -84,11 +121,16 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
         buttons_ &= ~mask;
         if (!buttons_) drag_ = nullptr;
     }
-    if ((!visible && !up) || !target_->contains(dest)) return;
-    WORD state = buttons_ | (up ? 0 : mask) | (held_[VK_CONTROL] ? MK_CONTROL : 0) | (held_[VK_SHIFT] ? MK_SHIFT : 0);
+    if (!up && (!visible || !interactive(dest))) return;
+    if (up && !target_->contains(dest)) return;
+    // 只读取该会话的左右 Ctrl 和 Shift 扫描码，不借用本机键盘的实时状态。
+    const bool control = held_[0x1d] || held_[0x9d];
+    const bool shift = held_[0x2a] || held_[0x36];
+    WORD state = buttons_ | (up ? 0 : mask) | (control ? MK_CONTROL : 0) | (shift ? MK_SHIFT : 0);
     // 只有滚轮消息要求屏幕坐标，其余鼠标消息使用命中控件客户区坐标。
     POINT client = screen;
     if (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL && !ScreenToClient(dest, &client)) return;
+    if (mask && !up) msg = clickMessage(dest, msg, mask, client);
     if (post(dest, msg, MAKEWPARAM(state, event.mouseData), MAKELPARAM(client.x, client.y)) && mask && !up) {
         buttons_ |= mask;
         focused_ = drag_ = dest;

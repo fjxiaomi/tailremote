@@ -14,13 +14,23 @@ private:
     void mouse(const MOUSEINPUT& event);
     HWND hit(POINT screen) const;
     HWND keyboardTarget() const;
+    bool interactive(HWND dest) const;
     bool post(HWND dest, UINT message, WPARAM w, LPARAM l) const;
+    UINT clickMessage(HWND dest, UINT down, WORD mask, POINT point);
     std::shared_ptr<WindowTarget> target_;
     POINT point_{}; // 以视频外框为基准的无符号 16 位比例坐标，不是系统绝对坐标。
     HWND focused_ = nullptr;
     HWND drag_ = nullptr;
     WORD buttons_ = 0;
-    // 按键释放必须送回原始控件，即使按住期间远程用户切换了输入框。
-    std::array<HWND, 256> held_{};
+    // 系统不会把投递的按下消息自动合成为双击，只能在当前会话及同一控件内配对。
+    struct Click {
+        HWND window = nullptr;
+        WORD button = 0;
+        POINT position{};
+        ULONGLONG time = 0;
+    } lastClick_;
+    // 前 256 个位置按物理扫描码（含 E0）隔离；后 256 个位置保留给没有扫描码的虚拟键。
+    // 左右修饰键与两个回车键分别释放，避免另一个按键仍被按住时误清状态。
+    std::array<HWND, 512> held_{};
 };
 }

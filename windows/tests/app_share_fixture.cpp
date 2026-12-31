@@ -5,7 +5,9 @@
 namespace {
 // 两个互相遮挡的真实顶层窗口：一个标准编辑控件和一个按帧轮询按键状态的小游戏。
 // 仅在显式运行集成测试时创建，避免抢占桌面焦点。
-HWND editor, game, field;
+HWND editor, game, field, local;
+// 不发布本地对照控件，以便在远程会话持续按键期间验证普通消息循环仍能独立响应。
+unsigned localClicks = 0;
 int x = 40;
 bool moving = false;
 
@@ -45,15 +47,37 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     case WM_APP + 2:
         observer.end();
         return 0;
+    case WM_APP + 3:
+        EnableWindow(hwnd, w != 0);
+        std::puts(w ? "enabled" : "disabled");
+        return 0;
+    case WM_APP + 4:
+        if (hwnd == game && moving) {
+            PostMessageW(local, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(16, 32));
+            PostMessageW(local, WM_LBUTTONUP, 0, MAKELPARAM(16, 32));
+            PostMessageW(local, WM_CHAR, L'乙', 1);
+        }
+        return 0;
+    case WM_CHAR:
+        if (hwnd == local && moving && w == L'乙' && localClicks == 1) std::puts("local-ok");
+        break;
     case WM_COMMAND:
         if (hwnd == editor && HIWORD(w) == EN_CHANGE) {
             wchar_t text[128]{};
             GetWindowTextW(field, text, 128);
             if (wcscmp(text, L"a远程") == 0) std::puts("text-ok");
+            if (wcscmp(text, L"a远程B") == 0 && moving) std::puts("concurrent-ok");
         }
         break;
+    case WM_LBUTTONDBLCLK:
+        if (hwnd == game) std::puts("double");
+        return 0;
     case WM_LBUTTONDOWN:
+        if (hwnd == local && l == MAKELPARAM(16, 32)) ++localClicks;
         if (hwnd == game) std::printf("click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
+        return 0;
+    case WM_RBUTTONDOWN:
+        if (hwnd == game) std::puts((w & MK_SHIFT) ? "right-shift" : "right");
         return 0;
     case WM_KEYDOWN:
     case WM_KEYUP:
@@ -98,6 +122,7 @@ int main() {
     cls.lpszClassName = L"TailRemoteTestWindow";
     cls.hInstance = GetModuleHandleW(nullptr);
     cls.lpfnWndProc = dispatch;
+    cls.style = CS_DBLCLKS;
     if (!RegisterClassW(&cls)) return 1;
     auto make = [&](const wchar_t* title) {
         return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls.lpszClassName, title,
@@ -107,7 +132,8 @@ int main() {
     game = make(L"TailRemote · Game");
     field = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
         140, 140, 360, 80, editor, nullptr, cls.hInstance, nullptr);
-    if (!editor || !game || !field) return 2;
+    local = CreateWindowExW(0, cls.lpszClassName, L"Local", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, cls.hInstance, nullptr);
+    if (!editor || !game || !field || !local) return 2;
     ShowWindow(editor, SW_SHOWNOACTIVATE);
     ShowWindow(game, SW_SHOWNOACTIVATE);
     SetTimer(game, 1, 16, nullptr);
