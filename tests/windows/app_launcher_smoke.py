@@ -1,0 +1,140 @@
+"""无参数启动真实应用共享面板，只操作测试进程自己的控件和回环端口。"""
+import contextlib
+import ctypes as c
+from ctypes import wintypes as w
+import http.client
+import json
+from pathlib import Path
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import time
+
+from app_sharing_smoke import lines, stop, wait_for
+
+user = c.windll.user32
+user.GetDlgItem.argtypes = [w.HWND, c.c_int]
+user.GetDlgItem.restype = w.HWND
+user.SendMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+user.SendMessageW.restype = w.LPARAM
+user.IsWindowEnabled.argtypes = [w.HWND]
+user.IsWindowVisible.argtypes = [w.HWND]
+user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
+WINDOWS, REFRESH, ALIAS, CODE, ADD, SHARES, REMOVE, ADDRESS, PORT, TOGGLE, LINK, COPY, NOTICE, PIN = range(1001, 1015)
+
+
+def launch_test(build, exe):
+    with contextlib.ExitStack() as stack:
+        fixture = subprocess.Popen([build / 'app-share-fixture.exe'], stdout=subprocess.PIPE,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+        stack.callback(stop, fixture)
+        lines(fixture)('ready ')
+        # 模拟从资源管理器打开，不能依赖工作目录、外部 Web 文件或终端输入。
+        host = subprocess.Popen([exe], stdin=subprocess.DEVNULL, cwd=build.parent,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        stack.callback(stop, host)
+        found = []
+
+        @c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+        def visit(hwnd, _):
+            pid = w.DWORD()
+            user.GetWindowThreadProcessId(hwnd, c.byref(pid))
+            if pid.value == host.pid and user.IsWindowVisible(hwnd) and user.GetDlgItem(hwnd, WINDOWS):
+                found.append(hwnd)
+                return False
+            return True
+
+        def panel_ready():
+            assert host.poll() is None, f'无参数启动意外退出，退出码 {host.returncode}'
+            user.EnumWindows(visit, 0)
+            return found
+
+        dialog = wait_for(panel_ready, 8)[0]
+        def control(index):
+            return user.GetDlgItem(dialog, index)
+
+        def send(index, message, param=0, arg=0):
+            return user.SendMessageW(control(index), message, param, arg)
+
+        def read(index):
+            buffer = c.create_unicode_buffer(512)
+            send(index, 0x000D, len(buffer), c.addressof(buffer))
+            return buffer.value
+
+        def write(index, value):
+            buffer = c.create_unicode_buffer(value)
+            assert send(index, 0x000C, 0, c.addressof(buffer))
+
+        def press(index):
+            assert user.IsWindowEnabled(control(index)), (index, read(NOTICE))
+            user.SendMessageW(dialog, 0x0111, index, control(index))
+
+        def choose(title):
+            # 用测试进程的 PID 精确定位，不能选择用户已打开的同名应用。
+            name = c.create_unicode_buffer(f'TailRemote · {title}   [{fixture.pid}]')
+            row = send(WINDOWS, 0x0158, -1, c.addressof(name))
+            assert row > 0, '未找到测试窗口'
+            assert send(WINDOWS, 0x014E, row) == row
+            user.SendMessageW(dialog, 0x0111, WINDOWS | (1 << 16), control(WINDOWS))
+
+        time.sleep(.3)
+        assert host.poll() is None and read(PORT) == '7450'
+        assert '127.0.0.1' in read(ADDRESS) and not user.IsWindowEnabled(control(TOGGLE))
+        assert not read(LINK) and not read(PIN)
+        press(REFRESH)
+        choose('Editor')
+        write(CODE, 'bad')
+        press(ADD)
+        assert '8' in read(NOTICE) and send(SHARES, 0x018B) == 0
+        codes = [secrets.token_hex(12), secrets.token_hex(12)]
+        for i, title in enumerate(['Editor', 'Game']):
+            choose(title)
+            write(ALIAS, title.lower())
+            write(CODE, codes[i])
+            press(ADD)
+            assert send(SHARES, 0x018B) == i + 1, read(NOTICE)
+        print('PASS: 无参数启动、窗口选择、短码拒绝、添加两个应用')
+        with socket.socket() as occupied:
+            occupied.bind(('127.0.0.1', 0))
+            occupied.listen()
+            port = occupied.getsockname()[1]
+            write(PORT, str(port))
+            press(TOGGLE)
+            wait_for(lambda: '无法监听' in read(NOTICE))
+            assert not read(LINK) and user.IsWindowEnabled(control(ADD))
+        press(TOGGLE)
+        base = f'https://127.0.0.1:{port}/app/'
+        wait_for(lambda: read(LINK) == base + 'game')
+        assert read(PIN) and not user.IsWindowEnabled(control(REMOVE))
+        assert send(SHARES, 0x0186, 0) == 0
+        user.SendMessageW(dialog, 0x0111, SHARES | (1 << 16), control(SHARES))
+        assert read(LINK) == base + 'editor'
+        # 对每个别名分别尝试另一应用的授权码；正确授权也不能借无效 SDP 建立会话。
+        for i, name in enumerate(['editor', 'game']):
+            for j, code in enumerate(codes):
+                conn = http.client.HTTPSConnection('127.0.0.1', port, context=ssl._create_unverified_context(), timeout=4)
+                with contextlib.closing(conn):
+                    conn.request('POST', f'/app/{name}/offer', json.dumps({'code':code,'sdp':'invalid'}),
+                                 {'Content-Type':'application/json'})
+                    assert conn.getresponse().status in ((400, 423) if i == j else (403,))
+        print('PASS: 占用端口提示、重试、独立链接和授权码')
+        press(TOGGLE)
+        wait_for(lambda: user.IsWindowEnabled(control(REMOVE)))
+        assert not read(LINK) and not read(PIN)
+        press(REMOVE)
+        assert send(SHARES, 0x018B) == 1
+        press(TOGGLE)
+        wait_for(lambda: read(LINK) == base + 'game')
+        user.SendMessageW(dialog, 0x0010, 0, 0)
+        assert host.wait(timeout=8) == 0
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            assert probe.connect_ex(('127.0.0.1', port)) != 0
+        print('PASS: 停止、移除、重新启动及关闭窗口后释放端口')
+
+
+if __name__ == '__main__':
+    folder = Path(sys.argv[1]).resolve()
+    launch_test(folder, Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else folder / 'TailRemote.Apps.exe')

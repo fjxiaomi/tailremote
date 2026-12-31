@@ -109,6 +109,12 @@ void Share::disconnect(const http::Request& req, http::Response& res) {
     res.status = 204;
 }
 
+void Share::stop() {
+    session_.reset();
+    lease_.clear();
+    diagnosticAt_ = 0;
+}
+
 bool Share::sweep() {
     std::unique_lock lock(mutex_, std::try_to_lock);
     if (!lock) return true;
@@ -146,17 +152,23 @@ bool AppServer::add(const std::string& id, std::shared_ptr<WindowTarget> target,
     return true;
 }
 
-int AppServer::run(const std::string& ip, int port, const std::atomic_bool& stop) {
+int AppServer::run(const std::string& ip, int port, const std::atomic_bool& stop, ServerStatus* status) {
+    auto fail = [status](const char* message) {
+        if (status) status->error = message;
+        else std::fprintf(stderr, "%s\n", message);
+        return 2;
+    };
     http::DirectTls tls;
     http::Server server;
     // 专用进程使用当前用户的身份文件，不能覆盖系统服务的密钥，也不要求管理员权限。
     PWSTR local = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return 2;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) return fail("无法访问用户数据目录。");
     const auto dir = fs::join(local, L"TailRemoteApps");
     CoTaskMemFree(local);
-    if (shares_.empty() || dir.empty() || !fs::createDirectories(dir)) return 2;
+    if (shares_.empty()) return fail("请至少添加一个应用窗口。");
+    if (dir.empty() || !fs::createDirectories(dir)) return fail("无法创建应用共享配置目录。");
     const auto pin = tls.load(fs::join(dir, L"apps.identity"));
-    if (pin.empty()) { std::fprintf(stderr, "无法加载应用共享 TLS 身份。\n"); return 2; }
+    if (pin.empty()) return fail("无法加载应用共享 TLS 身份，请检查当前用户的配置目录权限。");
     server.enableDirectTls(tls);
     const auto host = ip + ":" + std::to_string(port);
     const auto origin = "https://" + host;
@@ -186,10 +198,15 @@ int AppServer::run(const std::string& ip, int port, const std::atomic_bool& stop
         if (auto share = find(req.segment)) share->disconnect(req, res);
         else res.status = 403;
     });
-    if (!server.bind_to_port(ip.c_str(), port)) { std::fprintf(stderr, "无法绑定指定地址。\n"); return 2; }
-    std::printf("TLS SPKI SHA-256 (base64url): %s\n", pin.c_str());
-    for (auto& share : shares_) std::printf("%s/app/%s\n", origin.c_str(), share->id().c_str());
-    std::fflush(stdout);
+    if (!server.bind_to_port(ip.c_str(), port)) return fail("无法监听，请检查网卡地址或更换被占用的端口。");
+    if (status) {
+        status->fingerprint = pin;
+        status->ready.store(true, std::memory_order_release);
+    } else {
+        std::printf("TLS SPKI SHA-256 (base64url): %s\n", pin.c_str());
+        for (auto& share : shares_) std::printf("%s/app/%s\n", origin.c_str(), share->id().c_str());
+        std::fflush(stdout);
+    }
     // 等待所有 HTTP 工作线程退出后再析构各自的 WebRTC 会话和 TLS 身份。
     std::atomic_bool ended{false};
     std::thread listener([&]{ server.listen_after_bind(); ended = true; });
@@ -199,8 +216,11 @@ int AppServer::run(const std::string& ip, int port, const std::atomic_bool& stop
         if (!live) break;
         Sleep(200);
     }
+    const bool failed = ended && !stop;
     server.stop();
     listener.join();
-    return 0;
+    // 窗口版停止后进程仍存活，不能依赖 AppServer 析构来断开现有 WebRTC 控制者。
+    for (auto& share : shares_) share->stop();
+    return failed ? fail("应用共享监听意外结束，请重新启动共享。") : 0;
 }
 }

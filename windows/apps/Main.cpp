@@ -1,4 +1,5 @@
 #include "AppServer.h"
+#include "Launcher.h"
 #include <ws2tcpip.h>
 #include <roapi.h>
 #include <charconv>
@@ -102,6 +103,12 @@ int serve(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (argc == 1) {
+        // 双击时只释放系统为当前进程单独创建的控制台，不隐藏用户已有的终端。
+        DWORD process = 0;
+        if (GetConsoleProcessList(&process, 1) == 1 && process == GetCurrentProcessId()) FreeConsole();
+        return tv::apps::showLauncher();
+    }
     // 只临时设置共享控制台的输出编码，退出时恢复调用者原有设置。
     const UINT previous = GetConsoleOutputCP();
     SetConsoleOutputCP(CP_UTF8);

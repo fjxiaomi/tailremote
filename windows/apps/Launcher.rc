@@ -1,0 +1,36 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "Launcher.h"
+
+IDD_SHARE DIALOGEX 0, 0, 380, 328
+STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "TailRemote Apps  ·  应用共享"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    GROUPBOX        "1   添加应用窗口", -1, 10, 8, 360, 85
+    LTEXT           "应用窗口", -1, 20, 27, 44, 12
+    COMBOBOX        IDC_WINDOWS, 68, 24, 231, 132, CBS_DROPDOWNLIST | CBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON      "刷新", IDC_RESCAN, 305, 23, 55, 17
+    LTEXT           "访问别名", -1, 20, 51, 44, 12
+    EDITTEXT        IDC_ALIAS, 68, 48, 80, 16, ES_AUTOHSCROLL
+    LTEXT           "授权码", -1, 156, 51, 36, 12
+    EDITTEXT        IDC_CODE, 192, 48, 107, 16, ES_AUTOHSCROLL | ES_PASSWORD
+    DEFPUSHBUTTON   "添加", IDC_ADD, 305, 47, 55, 18
+    LTEXT           "每个窗口单独设置授权码，至少 8 个字节。可重复添加多个窗口。", -1, 20, 72, 340, 12
+    GROUPBOX        "2   共享列表", -1, 10, 99, 360, 76
+    LISTBOX         IDC_SHARES, 20, 114, 279, 51, LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP | WS_BORDER
+    PUSHBUTTON      "移除", IDC_REMOVE, 305, 114, 55, 17
+    GROUPBOX        "3   连接设置", -1, 10, 181, 360, 113
+    LTEXT           "监听地址", -1, 20, 200, 44, 12
+    COMBOBOX        IDC_ADDRESS, 68, 197, 158, 105, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "端口", -1, 232, 200, 24, 12
+    EDITTEXT        IDC_PORT, 258, 197, 41, 16, ES_NUMBER | ES_AUTOHSCROLL
+    PUSHBUTTON      "开始共享", IDC_TOGGLE, 305, 196, 55, 18
+    LTEXT           "默认仅本机可访问。其他设备连接时请选择局域网或 VPN 地址。", -1, 20, 221, 340, 12
+    LTEXT           "访问链接", -1, 20, 245, 44, 12
+    EDITTEXT        IDC_LINK, 68, 242, 231, 16, ES_AUTOHSCROLL | ES_READONLY
+    PUSHBUTTON      "复制链接", IDC_COPYLINK, 305, 241, 55, 18
+    LTEXT           "公钥指纹", -1, 20, 270, 44, 12
+    EDITTEXT        IDC_FINGERPRINT, 68, 267, 292, 16, ES_AUTOHSCROLL | ES_READONLY
+    LTEXT           "", IDC_NOTICE, 12, 302, 357, 23, SS_NOPREFIX
+END

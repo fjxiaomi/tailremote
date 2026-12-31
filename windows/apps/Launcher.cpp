@@ -1,0 +1,291 @@
+#include "AppServer.h"
+#include "Launcher.h"
+#include <commctrl.h>
+#include <roapi.h>
+#include <algorithm>
+#include <thread>
+
+namespace tv::apps {
+namespace {
+std::wstring wide(const std::string& text) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0);
+    std::wstring value(n, L'\0');
+    if (n) MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), value.data(), n);
+    return value;
+}
+
+// 下拉列表仅保留窗口标识和进程号。标题可能随文档或游戏帧率变化，不能作为身份依据。
+struct Candidate {
+    HWND handle;
+    DWORD pid;
+};
+
+// 界面线程独占窗口列表和配置；工作线程运行期间只读共享项，停止并回收后才能编辑。
+class Launcher {
+    HWND dialog_ = nullptr;
+    AppServer server_;
+    std::vector<Candidate> candidates_;
+    std::shared_ptr<WindowTarget> selectedTarget_;
+    std::vector<std::string> addresses_;
+    std::wstring baseUrl_;
+    std::thread worker_;
+    ServerStatus status_;
+    std::atomic_bool stop_{false}, finished_{false};
+    bool running_ = false, closing_ = false;
+
+    HWND control(int id) const { return GetDlgItem(dialog_, id); }
+    void notice(const wchar_t* text) { SetDlgItemTextW(dialog_, IDC_NOTICE, text); }
+    int selected() const { return int(SendDlgItemMessageW(dialog_, IDC_SHARES, LB_GETCURSEL, 0, 0)); }
+
+    static BOOL CALLBACK enumerate(HWND window, LPARAM context) {
+        DWORD pid = 0;
+        wchar_t title[512]{};
+        if (!IsWindowVisible(window) || IsIconic(window) || window == GetShellWindow() ||
+            !GetWindowThreadProcessId(window, &pid) || pid == GetCurrentProcessId() ||
+            !GetWindowTextW(window, title, ARRAYSIZE(title))) return TRUE;
+        auto& panel = *reinterpret_cast<Launcher*>(context);
+        std::wstring row = std::wstring(title) + L"   [" + std::to_wstring(pid) + L"]";
+        if (SendMessageW(panel.control(IDC_WINDOWS), CB_ADDSTRING, 0, LPARAM(row.c_str())) >= 0)
+            panel.candidates_.push_back({window, pid});
+        return TRUE;
+    }
+
+    void refresh() {
+        selectedTarget_.reset();
+        candidates_.clear();
+        HWND windows = control(IDC_WINDOWS);
+        SendMessageW(windows, CB_RESETCONTENT, 0, 0);
+        SendMessageW(windows, CB_ADDSTRING, 0, LPARAM(L"请选择要共享的应用或游戏窗口"));
+        EnumWindows(enumerate, LPARAM(this));
+        SendMessageW(windows, CB_SETCURSEL, 0, 0);
+        SetDlgItemTextW(dialog_, IDC_CODE, L"");
+        // 刷新网卡时仅保留仍然存在的明确选择，不能自动换到另一个网段。
+        HWND addresses = control(IDC_ADDRESS);
+        const auto old = size_t(SendMessageW(addresses, CB_GETCURSEL, 0, 0));
+        const std::string previous = old < addresses_.size() ? addresses_[old] : "127.0.0.1";
+        addresses_.clear();
+        SendMessageW(addresses, CB_RESETCONTENT, 0, 0);
+        auto insert = [&](const std::string& ip, const std::wstring& label) {
+            if (SendMessageW(addresses, CB_ADDSTRING, 0, LPARAM(label.c_str())) >= 0) addresses_.push_back(ip);
+        };
+        insert("127.0.0.1", L"127.0.0.1  ·  仅本机");
+        for (const auto& nic : listDirectInterfaces()) insert(nic.address, wide(nic.address + "  ·  " + nic.name));
+        auto it = std::find(addresses_.begin(), addresses_.end(), previous);
+        SendMessageW(addresses, CB_SETCURSEL, it == addresses_.end() ? 0 : it - addresses_.begin(), 0);
+        notice(candidates_.empty() ? L"未找到可选窗口。请打开应用并取消最小化，再点击刷新。" : L"尚未共享。选择窗口、填写授权码后点击“添加”。");
+    }
+
+    void suggestAlias() {
+        for (unsigned n = 1;; ++n) {
+            const auto alias = "app" + std::to_string(n);
+            size_t i = 0;
+            while (i < server_.size() && server_.item(i).id() != alias) ++i;
+            if (i == server_.size()) {
+                SetDlgItemTextW(dialog_, IDC_ALIAS, wide(alias).c_str());
+                return;
+            }
+        }
+    }
+
+    void updateLink() {
+        const int row = selected();
+        const bool valid = row >= 0 && size_t(row) < server_.size();
+        std::wstring url;
+        if (valid && running_ && !stop_ && server_.item(row).valid())
+            url = baseUrl_ + wide(server_.item(row).id());
+        SetDlgItemTextW(dialog_, IDC_LINK, url.c_str());
+        EnableWindow(control(IDC_COPYLINK), !url.empty());
+        EnableWindow(control(IDC_REMOVE), valid && !worker_.joinable());
+        EnableWindow(control(IDC_TOGGLE), worker_.joinable() ? running_ && !stop_ : server_.size() > 0);
+    }
+
+    void setEditing(bool enabled) {
+        for (int id : {IDC_WINDOWS, IDC_RESCAN, IDC_ALIAS, IDC_CODE, IDC_ADD, IDC_ADDRESS, IDC_PORT})
+            EnableWindow(control(id), enabled);
+        SetDlgItemTextW(dialog_, IDC_TOGGLE, enabled ? L"开始共享" : L"停止共享");
+        SetDlgItemTextW(dialog_, IDC_FINGERPRINT, L"");
+        updateLink();
+    }
+
+    // 先绑定用户实际选中的窗口实例。即使输入授权码时窗口被销毁，复用的句柄也无法继承选择。
+    void chooseWindow() {
+        selectedTarget_.reset();
+        SetDlgItemTextW(dialog_, IDC_CODE, L"");
+        const auto index = SendMessageW(control(IDC_WINDOWS), CB_GETCURSEL, 0, 0);
+        if (index <= 0 || size_t(index) > candidates_.size()) return notice(L"请先从列表中选择应用窗口。");
+        const auto& candidate = candidates_[index - 1];
+        auto target = WindowTarget::bind(candidate.handle);
+        DWORD pid = 0;
+        if (!target || !GetWindowThreadProcessId(candidate.handle, &pid) || pid != candidate.pid)
+            return notice(L"窗口已变化、已最小化或无权限。请刷新后重新选择。");
+        selectedTarget_ = std::move(target);
+        notice(L"请输入该窗口的授权码，然后点击“添加”。");
+    }
+
+    void add() {
+        if (!selectedTarget_) return notice(L"请先选择可共享的应用窗口。");
+        RECT bounds{};
+        wchar_t title[512]{};
+        if (!selectedTarget_->frame(bounds) || !GetWindowTextW(selectedTarget_->handle(), title, ARRAYSIZE(title)))
+            return notice(L"窗口已关闭或最小化。请刷新后重新选择。");
+        wchar_t alias[50]{};
+        GetDlgItemTextW(dialog_, IDC_ALIAS, alias, ARRAYSIZE(alias));
+        const std::wstring name(alias);
+        if (name.empty() || name.size() > 48 || name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != name.npos)
+            return notice(L"别名请使用 1 至 48 位英文字母、数字、下划线或短横线。");
+        // 明文只用于派生当前窗口的校验值，列表、链接和日志均不保存授权码。
+        wchar_t password[130]{};
+        char bytes[128]{};
+        int n = GetDlgItemTextW(dialog_, IDC_CODE, password, ARRAYSIZE(password));
+        int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, password, n, bytes, sizeof(bytes), nullptr, nullptr);
+        SecureZeroMemory(password, sizeof(password));
+        const std::string_view code(bytes, size);
+        const bool validCode = size >= 8 && isValidDirectCode(code);
+        std::string id;
+        for (wchar_t ch : name) id.push_back(static_cast<char>(ch));
+        const bool added = validCode && server_.add(id, selectedTarget_, code);
+        SecureZeroMemory(bytes, sizeof(bytes));
+        if (!validCode) return notice(L"请输入 8 至 128 个 UTF-8 字节的非空白授权码。");
+        if (!added) return notice(L"添加失败。请检查别名或窗口是否重复，一次最多添加 16 项。");
+        SetDlgItemTextW(dialog_, IDC_CODE, L"");
+        const auto label = name + L"    ·    " + title;
+        auto row = SendMessageW(control(IDC_SHARES), LB_ADDSTRING, 0, LPARAM(label.c_str()));
+        if (row < 0) {
+            server_.remove(server_.size() - 1);
+            return notice(L"无法更新共享列表，未添加该窗口。");
+        }
+        selectedTarget_.reset();
+        SendMessageW(control(IDC_SHARES), LB_SETCURSEL, row, 0);
+        SendMessageW(control(IDC_WINDOWS), CB_SETCURSEL, 0, 0);
+        suggestAlias();
+        updateLink();
+        notice(L"已添加。可继续添加其他窗口，或选择监听地址后点击“开始共享”。");
+    }
+
+    void remove(size_t index) {
+        if (index >= server_.size()) return;
+        server_.remove(index);
+        SendMessageW(control(IDC_SHARES), LB_DELETESTRING, index, 0);
+        if (server_.size()) SendMessageW(control(IDC_SHARES), LB_SETCURSEL, std::min(index, server_.size()-1), 0);
+    }
+
+    void start() {
+        BOOL valid = FALSE;
+        const UINT port = GetDlgItemInt(dialog_, IDC_PORT, &valid, FALSE);
+        if (!valid || port < 1024 || port > 65535) return notice(L"请输入 1024 至 65535 之间的端口号。");
+        auto index = size_t(SendMessageW(control(IDC_ADDRESS), CB_GETCURSEL, 0, 0));
+        if (index >= addresses_.size() || !server_.size()) return notice(L"请选择监听地址并添加应用。");
+        const auto ip = addresses_[index];
+        baseUrl_ = L"https://" + wide(ip) + L":" + std::to_wstring(port) + L"/app/";
+        stop_ = false;
+        finished_ = false;
+        status_.ready = false;
+        status_.error.clear();
+        status_.fingerprint.clear();
+        if (!SetTimer(dialog_, 1, 120, nullptr)) return notice(L"无法启动状态监视，请重新打开程序。");
+        notice(L"正在启动共享…");
+        SetDlgItemTextW(dialog_, IDC_CODE, L"");
+        worker_ = std::thread([this, ip, port] {
+            HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+            if (FAILED(hr)) status_.error = "无法初始化 Windows 运行环境。";
+            else {
+                server_.run(ip, int(port), stop_, &status_);
+                RoUninitialize();
+            }
+            finished_ = true;
+        });
+        setEditing(false);
+    }
+
+    // 工作线程绝不直接操作控件。等待网络和媒体退出后再恢复编辑或关闭窗口。
+    void poll() {
+        if (!worker_.joinable()) return;
+        if (finished_) {
+            KillTimer(dialog_, 1);
+            worker_.join();
+            if (closing_) { EndDialog(dialog_, 0); return; }
+            running_ = false;
+            for (size_t i = server_.size(); i > 0; --i) if (!server_.item(i-1).valid()) remove(i-1);
+            setEditing(true);
+            notice(!status_.error.empty() ? wide(status_.error).c_str() : stop_ ? L"共享已停止。" : L"共享窗口已关闭，请刷新后重新添加。");
+        } else if (status_.ready.load(std::memory_order_acquire) && !stop_ && !running_) {
+            running_ = true;
+            SetDlgItemTextW(dialog_, IDC_FINGERPRINT, wide(status_.fingerprint).c_str());
+            updateLink();
+            notice(L"共享中。选择列表中的窗口即可复制对应链接；请单独告知对方授权码。");
+        } else if (running_ && IsWindowEnabled(control(IDC_COPYLINK)) && selected() >= 0 && !server_.item(selected()).valid()) {
+            updateLink();
+            notice(L"所选窗口已关闭，其他共享不受影响。");
+        }
+    }
+
+    INT_PTR handle(UINT msg, WPARAM w) {
+        if (msg == WM_INITDIALOG) {
+            HICON icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101));
+            SendMessageW(dialog_, WM_SETICON, ICON_BIG, LPARAM(icon));
+            SetDlgItemInt(dialog_, IDC_PORT, 7450, FALSE);
+            SendMessageW(control(IDC_ALIAS), EM_SETLIMITTEXT, 49, 0);
+            SendMessageW(control(IDC_CODE), EM_SETLIMITTEXT, 129, 0);
+            SendMessageW(control(IDC_PORT), EM_SETLIMITTEXT, 6, 0);
+            refresh();
+            suggestAlias();
+            setEditing(true);
+            return TRUE;
+        }
+        if (msg == WM_TIMER && w == 1) { poll(); return TRUE; }
+        if (msg == WM_CLOSE || (msg == WM_COMMAND && LOWORD(w) == IDCANCEL)) {
+            if (!worker_.joinable()) EndDialog(dialog_, 0);
+            else { closing_ = true; stop_ = true; updateLink(); notice(L"正在断开连接…"); }
+            return TRUE;
+        }
+        if (msg != WM_COMMAND) return FALSE;
+        const int id = LOWORD(w);
+        if (id == IDC_WINDOWS && HIWORD(w) == CBN_SELCHANGE && !worker_.joinable()) {
+            chooseWindow();
+            return TRUE;
+        }
+        if (id == IDC_SHARES && HIWORD(w) == LBN_SELCHANGE) { updateLink(); return TRUE; }
+        if (HIWORD(w) != BN_CLICKED) return FALSE;
+        if (id == IDC_COPYLINK && IsWindowEnabled(control(id))) {
+            SendMessageW(control(IDC_LINK), EM_SETSEL, 0, -1);
+            SendMessageW(control(IDC_LINK), WM_COPY, 0, 0);
+            notice(L"已复制访问链接，不包含授权码。");
+        } else if (id == IDC_TOGGLE && worker_.joinable()) {
+            stop_ = true;
+            updateLink();
+            notice(L"正在停止共享…");
+        } else if (!worker_.joinable()) {
+            if (id == IDC_RESCAN) refresh();
+            else if (id == IDC_ADD) add();
+            else if (id == IDC_REMOVE) { remove(size_t(selected())); suggestAlias(); updateLink(); notice(L"已移除所选窗口。"); }
+            else if (id == IDC_TOGGLE) start();
+        }
+        return TRUE;
+    }
+
+    static INT_PTR CALLBACK proc(HWND dialog, UINT msg, WPARAM w, LPARAM l) {
+        auto* panel = reinterpret_cast<Launcher*>(GetWindowLongPtrW(dialog, DWLP_USER));
+        if (msg == WM_INITDIALOG) {
+            panel = reinterpret_cast<Launcher*>(l);
+            panel->dialog_ = dialog;
+            SetWindowLongPtrW(dialog, DWLP_USER, LONG_PTR(panel));
+        }
+        return panel ? panel->handle(msg, w) : FALSE;
+    }
+public:
+    int show() {
+        INT_PTR rc = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_SHARE), nullptr, proc, LPARAM(this));
+        if (worker_.joinable()) { stop_ = true; worker_.join(); }
+        if (rc != -1) return int(rc);
+        MessageBoxW(nullptr, L"无法创建应用共享面板，请确认使用的是完整的 Windows 版本。", L"TailRemote Apps", MB_ICONERROR);
+        return 2;
+    }
+};
+}
+
+int showLauncher() {
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&controls);
+    return Launcher{}.show();
+}
+}
