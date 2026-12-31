@@ -25,6 +25,7 @@ INIT_ONCE g_apiOnce = INIT_ONCE_STATIC_INIT;
 SyntheticPointerApi g_api{};
 
 BOOL CALLBACK initSyntheticPointerApi(PINIT_ONCE, PVOID, PVOID*) {
+#if !defined(TAILREMOTE_WINDOW_ONLY)
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     if (!user32) user32 = LoadLibraryW(L"user32.dll");
     if (user32) {
@@ -36,6 +37,7 @@ BOOL CALLBACK initSyntheticPointerApi(PINIT_ONCE, PVOID, PVOID*) {
             GetProcAddress(user32, "DestroySyntheticPointerDevice"));
         g_api.available = (g_api.create != nullptr && g_api.inject != nullptr && g_api.destroy != nullptr);
     }
+#endif
     return TRUE;
 }
 

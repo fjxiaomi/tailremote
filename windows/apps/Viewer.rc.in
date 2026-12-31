@@ -1,0 +1,4 @@
+201 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/apps/viewer/index.html"
+202 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/apps/viewer/viewer.js"
+203 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/../web/input-sender.js"
+204 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/apps/viewer/viewer.css"

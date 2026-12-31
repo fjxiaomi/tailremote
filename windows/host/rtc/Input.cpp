@@ -94,17 +94,6 @@ constexpr DWORD upFlags[kMouseButtonCount] = {
 };
 constexpr DWORD buttonData[kMouseButtonCount] = {0, 0, 0, XBUTTON1, XBUTTON2};
 
-LONG normCoord(double norm, LONG lo, LONG hi, int origin, int extent) {
-    const double clamped = tr_wire_clamp_norm(norm);
-    const double span = (hi > lo) ? static_cast<double>(hi - lo - 1) : 0.0;
-    const double pixel = static_cast<double>(lo) + clamped * std::max(0.0, span);
-    const double vOrigin = static_cast<double>(GetSystemMetrics(origin));
-    const double vExtent = static_cast<double>(std::max(1, GetSystemMetrics(extent)));
-    const double rawMapped = ((pixel - vOrigin) + 0.5) * 65536.0 / vExtent;
-    const double mapped = tr_wire_f64_finite(rawMapped) ? std::clamp(rawMapped, 0.0, 65535.0) : 0.0;
-    return static_cast<LONG>(std::lround(mapped));
-}
-
 LONG stepAxis(double& acc, double delta) {
     if (!tr_wire_f64_finite(delta)) return 0;
     if (!tr_wire_f64_finite(acc)) acc = 0.0;
@@ -138,17 +127,32 @@ void Input::onStateMouseButton(void* ctx, uint8_t button, bool down) {
     static_cast<Input*>(ctx)->mouse(down ? downFlags[button] : upFlags[button], 0, 0, buttonData[button]);
 }
 
+LONG Input::normCoord(double norm, LONG lo, LONG hi, int origin, int extent) const {
+    if (windowOnly_) return LONG(std::lround(tr_wire_clamp_norm(norm) * 65535.0));
+    const double clamped = tr_wire_clamp_norm(norm);
+    const double span = (hi > lo) ? static_cast<double>(hi - lo - 1) : 0.0;
+    const double pixel = static_cast<double>(lo) + clamped * std::max(0.0, span);
+    const double vOrigin = static_cast<double>(GetSystemMetrics(origin));
+    const double vExtent = static_cast<double>(std::max(1, GetSystemMetrics(extent)));
+    const double rawMapped = ((pixel - vOrigin) + 0.5) * 65536.0 / vExtent;
+    const double mapped = tr_wire_f64_finite(rawMapped) ? std::clamp(rawMapped, 0.0, 65535.0) : 0.0;
+    return static_cast<LONG>(std::lround(mapped));
+}
+
 void Input::sendInputs(UINT count, INPUT* events) {
     if (sink_) {
         sink_(sinkCtx_, count, events);
         return;
     }
+#if !defined(TAILREMOTE_WINDOW_ONLY)
+    if (windowOnly_) return;
     if (SendInput(count, events, sizeof(INPUT)) == 0) {
         if (syncDesktop(true)) {
             stylus_.notifyDesktopChanged();
         }
         SendInput(count, events, sizeof(INPUT));
     }
+#endif
 }
 
 void Input::mouse(DWORD flags, LONG x, LONG y, DWORD data) {
@@ -220,6 +224,7 @@ void Input::setBounds(RECT bounds) {
 
 void Input::receiveBinary(const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
+    if (windowOnly_ && (!sink_ || data[0] == TR_WIRE_OP_PEN)) return;
     if (data[0] == TR_WIRE_OP_PEN) {
         std::lock_guard lock(mutex_);
         if (closed_) return;

@@ -85,9 +85,11 @@ VideoPipeline::VideoPipeline(Display display,
         };
 
         auto runCaptureSession = [&](HDESK& assignedDesk, bool refreshOnStart) -> ThreadExit {
-            DesktopSyncState sync = syncThreadInputDesktopDetailed(&assignedDesk);
+            // 应用共享不跟随桌面切换，更不能切入登录、锁屏或提权界面。
+            if (currentDisplay.target && isCurrentProcessSessionLocked()) return ThreadExit::Fatal;
+            DesktopSyncState sync = currentDisplay.target ? checkThreadInputDesktop() : syncThreadInputDesktopDetailed(&assignedDesk);
             for (int attempt = 0;
-                 attempt < 3 && !sync.attachedToInput &&
+                 attempt < 3 && !currentDisplay.target && !sync.attachedToInput &&
                  shouldRetryFreshThreadDesktopAttach(sync.lastError) && !stop.stop_requested();
                  ++attempt) {
                 waitForStop(25);
@@ -255,6 +257,8 @@ VideoPipeline::VideoPipeline(Display display,
                     const int initFps = std::max(1, stats->captureFps.load(std::memory_order_relaxed));
                     const auto targetSize = targetSizeFor(currentDisplay, initFps);
                     const bool wantHdr = hdr && !hdrFallback && codec == VideoCodec::H265 && currentDisplay.hdr;
+                    // 窗口实例过期时立即终止，防止重建帧池时采到另一个进程的窗口。
+                    if (currentDisplay.target && !currentDisplay.target->valid()) return ThreadExit::Fatal;
                     desktop = Desktop::create(currentDisplay, &iterErr, targetSize.width, targetSize.height, wantHdr);
                     if (!desktop) {
                         iterFailed = true;
@@ -334,6 +338,7 @@ VideoPipeline::VideoPipeline(Display display,
                                 waitMs = static_cast<unsigned>(std::clamp<long long>(stillRemMs, 1, capMs));
                             }
                         }
+                        if (currentDisplay.target && !currentDisplay.target->valid()) return ThreadExit::Fatal;
                         auto res = desktop->captureFrame(waitMs, stats->showCursor.load(std::memory_order_relaxed), &iterErr);
                         const auto now = std::chrono::steady_clock::now();
                         if (bridgeRecovery.probedPid != 0 && desktop->isSoftwareCapture()) {
@@ -364,6 +369,14 @@ VideoPipeline::VideoPipeline(Display display,
                             break;
                         }
                         if (res == CaptureResult::Recreate) {
+                            if (currentDisplay.target) {
+                                auto size = desktop->windowSize();
+                                if (size.cx < 2 || size.cy < 2 || size.cx > 16384 || size.cy > 16384)
+                                    return ThreadExit::Fatal;
+                                currentDisplay.bounds = {0, 0, size.cx, size.cy};
+                                stats->forceKeyFrame.store(true, std::memory_order_release);
+                                waitForStop(30);
+                            }
                             if (const uint32_t pid = desktop->probedBridgePid(); pid != 0) {
                                 beginSoftwareBridgeRecovery(bridgeRecovery, pid);
                             } else {

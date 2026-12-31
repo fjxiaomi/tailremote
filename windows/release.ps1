@@ -116,6 +116,19 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Zopfli 15 ZIP packaging failed (Python zopfli module required)." }
     Write-Output $zipPath
 
+    # 应用共享不依赖桌面服务。单独发布，避免把它安装为系统服务或扩大原安装包的文件清单。
+    $appsDir = Join-Path $stage 'TailRemote.Apps'
+    New-Item -ItemType Directory -Path $appsDir | Out-Null
+    Copy-Item -LiteralPath (Join-Path $out 'TailRemote.Apps.exe') -Destination $appsDir
+    Invoke-CodeSign (Join-Path $appsDir 'TailRemote.Apps.exe')
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'apps\README.md') -Destination $appsDir
+    foreach ($doc in @('LICENSE','THIRD_PARTY_LICENSES.md')) {
+        Copy-Item -LiteralPath (Join-Path $root $doc) -Destination $appsDir
+    }
+    $appsZip = Join-Path (Resolve-Path $OutputDir).Path "TailRemote.Apps-$Version-windows-$Architecture.zip"
+    Compress-Archive -LiteralPath $appsDir -DestinationPath $appsZip -Force
+    Write-Output $appsZip
+
     $setupSrc=Join-Path $out 'TailRemote.Setup.exe'
     if(Test-Path -LiteralPath $setupSrc){
         $setupPath=Join-Path (Resolve-Path $OutputDir).Path "TailRemote-$Version-windows-$Architecture-setup.exe"

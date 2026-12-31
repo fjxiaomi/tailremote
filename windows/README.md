@@ -1,5 +1,7 @@
 # Windows host
 
+**Share a single application instead of the desktop:** [TailRemote Apps 使用说明](apps/README.md). The standalone `TailRemote.Apps.exe` serves multiple authorized windows on a dedicated HTTPS port. It posts input only to supported window controls and games; it does not emulate a global keyboard or mouse.
+
 Install via the single-file `TailRemote-windows-x64-setup.exe` installer (or extract the portable `.zip` and run `TailRemote.exe` in the signed-in desktop session). Install Tailscale, connect it to the tailnet and enable HTTPS (or switch to LAN / VPN mode). The native Win32 panel uses the Windows system libraries. The tray menu opens the panel or quits the host. Use the HTTPS address shown in the panel on another tailnet device.
 
 ## Command-line build

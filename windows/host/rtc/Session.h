@@ -1,6 +1,7 @@
 #pragma once
 #include "media/CapturePolicy.h"
 #include "Input.h"
+#include "WindowInput.h"
 #include "focus/TextFocusProbe.h"
 #include "Loopback.h"
 #include "RtcMedia.h"
@@ -77,6 +78,7 @@ public:
 
 private:
     friend struct SessionBitrateTestAccess;
+    friend struct AppInputTestAccess;
     static void onConnectedCb(void* ud);
     static void onDisconnectedCb(void* ud);
     static void onRequestKeyframeCb(void* ud);
@@ -92,6 +94,8 @@ private:
 
     Rtc& rtc_;
     Display display_;
+    // 输入接收器需比 Input 活得更久，以处理断线释放。
+    std::unique_ptr<WindowInput> windowInput_;
     Input input_;
     std::unique_ptr<TextFocusProbe> textFocus_;
     tailrtc_t* transport_ = nullptr;
@@ -110,6 +114,7 @@ private:
     std::chrono::steady_clock::time_point created_ = std::chrono::steady_clock::now();
     std::atomic_bool connected_{false};
     std::atomic_bool closed_{false};
+    std::atomic_bool windowReady_{false};
     std::atomic_bool dcOpen_{false};
     std::atomic<uint64_t> connectedAtMs_{0};
     std::atomic<uint64_t> lastKeyframeReqMs_{0};

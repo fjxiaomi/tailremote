@@ -420,6 +420,8 @@ bool Desktop::resizeOutput(int width, int height, std::string* err) {
 }
 
 bool Desktop::init(const Display& display, std::string* err, int targetWidth, int targetHeight, bool hdrOutput) {
+    if (display.target && (!display.window || display.window != display.target->handle() ||
+                           !display.target->valid())) return false;
     bounds_ = display.bounds;
     displayName_ = display.name;
     monitorCapture_ = !display.window;
@@ -567,7 +569,8 @@ bool Desktop::init(const Display& display, std::string* err, int targetWidth, in
         return initVideoProcessorFallback(w, h, &vpErr);
     };
     if (display.window) {
-        graphics_ = GraphicsCapture::create(monitor_, device_.Get(), display.window, false, false, err, nullptr, hdr_);
+        graphics_ = GraphicsCapture::create(monitor_, device_.Get(), display.window, false, false, err, nullptr, hdr_, bool(display.target));
+        if (display.target && !display.target->valid()) return false;
         if (!graphics_) return false;
     } else if (isSecureDesktopActive()) {
         const auto sync = checkThreadInputDesktop();

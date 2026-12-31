@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>TailRemote · 应用共享</title>
+  <link rel="stylesheet" href="/viewer.css">
+  <script type="module" src="/viewer.js"></script>
+</head>
+<body>
+  <main>
+    <form id="login">
+      <div class="brand"><span class="symbol" aria-hidden="true"></span> TailRemote</div>
+      <h1>连接到 <bdi id="app"></bdi></h1>
+      <p>仅共享指定应用窗口，不共享整个桌面。</p>
+      <label for="code">应用授权码</label>
+      <div class="row"><input id="code" type="password" autocomplete="off" maxlength="128" required autofocus><button id="join">连接</button></div>
+      <p id="status" role="status"></p>
+    </form>
+    <section id="stage" hidden>
+      <video id="screen" muted playsinline autoplay tabindex="0" aria-label="远程应用"></video>
+      <nav>
+        <strong id="name"></strong>
+        <select id="mode" aria-label="输入模式"><option value="app">应用输入</option><option value="game">游戏按键</option></select>
+        <button id="write">文字</button><button id="full">全屏</button><button id="quit">断开</button>
+      </nav>
+      <form id="composer" hidden><input placeholder="发送文字到当前控件" autocomplete="off" maxlength="1024" aria-label="远程文字"><button>发送</button><button type="button" id="cancel">取消</button></form>
+    </section>
+  </main>
+</body>
+</html>

@@ -13,8 +13,8 @@ public:
     using PenSink = Stylus::PenSink;
 
     explicit Input(RECT bounds, InputSink sink = nullptr, void* sinkCtx = nullptr,
-                   PenSink penSink = nullptr, void* penSinkCtx = nullptr)
-        : bounds_(bounds), sink_(sink), sinkCtx_(sinkCtx), stylus_(penSink, penSinkCtx) {
+                   PenSink penSink = nullptr, void* penSinkCtx = nullptr, bool windowOnly = false)
+        : bounds_(bounds), sink_(sink), sinkCtx_(sinkCtx), windowOnly_(windowOnly), stylus_(penSink, penSinkCtx) {
         tr_input_state_init(&state_, 0x1Du);
     }
     RECT bounds() { std::lock_guard lock(mutex_); return bounds_; }
@@ -42,6 +42,9 @@ private:
     RECT bounds_;
     InputSink sink_ = nullptr;
     void* sinkCtx_ = nullptr;
+    // 窗口模式下保持视频比例坐标，禁止注入全局输入或触控笔。
+    const bool windowOnly_;
+    LONG normCoord(double norm, LONG lo, LONG hi, int origin, int extent) const;
     std::mutex mutex_;
     tr_input_state_t state_{};
     bool closed_ = false;

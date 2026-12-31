@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d11.h>
+#include "WindowTarget.h"
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
@@ -20,6 +21,8 @@ struct Display {
     std::wstring name;
     RECT bounds;
     HWND window{};
+    // 非空时必须使用这一实例的窗口采集和专用输入路径，禁止回退到显示器。
+    std::shared_ptr<WindowTarget> target;
     bool primary;
     UINT vendor;
     std::string gpu;
@@ -62,6 +65,8 @@ public:
     void setSoftwareBridgeRecoveryPolicy(uint64_t probeDelayMs, uint32_t suppressedPid,
                                          uint64_t suppressedUntilMs = 0);
     bool resizeOutput(int width, int height, std::string* err);
+    // 窗口调整尺寸时 WGC 帧池仍为旧尺寸，重新建池前以实际内容尺寸重算编码分辨率。
+    SIZE windowSize() const { return windowSize_; }
     int width() const { return width_; }
     int height() const { return height_; }
     uint64_t captureTimeNs() const { return captureTimeNs_; }
@@ -120,6 +125,7 @@ private:
     std::wstring displayName_;
     LUID adapterLuid_{};
     bool monitorCapture_ = false;
+    SIZE windowSize_{};
     bool usingFallbackAdapter_ = false;
     bool gdiSecureFallback_ = false;
     bool softwareGdiFallback_ = false;

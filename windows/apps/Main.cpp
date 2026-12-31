@@ -1,0 +1,115 @@
+#include "AppServer.h"
+#include <ws2tcpip.h>
+#include <roapi.h>
+#include <charconv>
+#include <cstdio>
+
+namespace {
+std::atomic_bool stopping{false};
+BOOL WINAPI onClose(DWORD signal) {
+    if (signal != CTRL_C_EVENT && signal != CTRL_BREAK_EVENT) return FALSE;
+    stopping = true;
+    return TRUE;
+}
+
+// 仅在本机显式执行 --list 时输出窗口列表，网络端不能枚举进程或窗口。
+BOOL CALLBACK listWindow(HWND hwnd, LPARAM) {
+    wchar_t title[512];
+    DWORD pid = 0;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || !GetWindowTextW(hwnd, title, 512) ||
+        !GetWindowThreadProcessId(hwnd, &pid) || hwnd == GetShellWindow() || pid == GetCurrentProcessId()) return TRUE;
+    char text[2048]{};
+    WideCharToMultiByte(CP_UTF8, 0, title, -1, text, sizeof(text), nullptr, nullptr);
+    // 窗口标题由其他程序控制，不能允许它向本地终端写入控制序列。
+    for (char& c : text) if (c && static_cast<unsigned char>(c) < 32) c = ' ';
+    std::printf("%llu\t%lu\t%s\n", reinterpret_cast<UINT_PTR>(hwnd), pid, text);
+    return TRUE;
+}
+
+// 不从命令行或 URL 读取授权码；终端关闭回显，管道输入则每行对应一个共享项。
+bool readCode(std::string& code) {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    if (GetConsoleMode(in, &mode)) {
+        if (!SetConsoleMode(in, mode & ~ENABLE_ECHO_INPUT)) return false;
+        wchar_t line[132]{};
+        DWORD n = 0;
+        const bool ok = ReadConsoleW(in, line, 131, &n, nullptr) && n && line[n-1] == L'\n';
+        SetConsoleMode(in, mode);
+        std::fputc('\n', stderr);
+        while (n && (line[n-1] == L'\r' || line[n-1] == L'\n')) --n;
+        char bytes[128];
+        const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, line, int(n), bytes, 128, nullptr, nullptr);
+        if (ok && size > 0) code.assign(bytes, size);
+        SecureZeroMemory(bytes, sizeof(bytes));
+        SecureZeroMemory(line, sizeof(line));
+        return ok && size > 0;
+    }
+    for (int c; (c = std::getchar()) != EOF && c != '\n';) {
+        if (code.size() >= 128) return false;
+        code.push_back(char(c));
+    }
+    return !code.empty();
+}
+
+template<typename T> bool number(std::string_view text, T& value) {
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    return error == std::errc{} && end == text.data() + text.size() && value != 0;
+}
+
+int serve(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--list") {
+        std::puts("HWND\tPID\t窗口标题");
+        EnumWindows(listWindow, 0);
+        return 0;
+    }
+    std::string ip = "127.0.0.1";
+    int port = 7450;
+    tv::apps::AppServer server;
+    bool any = false;
+    for (int i = 1; i < argc; i += 2) {
+        const std::string_view key(argv[i]);
+        if (i + 1 >= argc) return 1;
+        const std::string value(argv[i+1]);
+        if (key == "--bind") {
+            IN_ADDR addr{};
+            if (InetPtonA(AF_INET, value.c_str(), &addr) != 1 || addr.S_un.S_addr == 0) return 1;
+            ip = value;
+        } else if (key == "--port") {
+            if (!number(value, port) || port < 1024 || port > 65535) return 1;
+        } else if (key == "--share") {
+            const auto pos = value.find('=');
+            UINT_PTR handle = 0;
+            if (pos == value.npos || !number(std::string_view(value).substr(pos+1), handle)) return 1;
+            const auto id = value.substr(0, pos);
+            const auto window = reinterpret_cast<HWND>(handle);
+            // 输入密码期间句柄可能被复用，先固定窗口实例再展示标题并授权。
+            auto target = tv::WindowTarget::bind(window);
+            if (!target) { std::fprintf(stderr, "窗口不可共享，请重新运行 --list 查看可用句柄。\n"); return 2; }
+            listWindow(window, 0);
+            std::fflush(stdout);
+            std::fprintf(stderr, "[%s] 请输入授权码（8 至 128 个 UTF-8 字节）：", id.c_str());
+            std::string code;
+            const bool ok = readCode(code) && server.add(id, std::move(target), code);
+            SecureZeroMemory(code.data(), code.size());
+            if (!ok) { std::fprintf(stderr, "共享失败，请检查授权码、别名、窗口句柄和进程权限。\n"); return 2; }
+            any = true;
+        } else return 1;
+    }
+    return any ? server.run(ip, port, stopping) : 1;
+}
+}
+
+int main(int argc, char** argv) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // 只临时设置共享控制台的输出编码，退出时恢复调用者原有设置。
+    const UINT previous = GetConsoleOutputCP();
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCtrlHandler(onClose, TRUE);
+    const HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+    const int result = SUCCEEDED(hr) ? serve(argc, argv) : 2;
+    if (result == 1) std::puts("TailRemote.Apps.exe --list\nTailRemote.Apps.exe [--bind IPv4] [--port 7450] --share editor=HWND [--share game=HWND ...]");
+    if (SUCCEEDED(hr)) RoUninitialize();
+    if (previous) SetConsoleOutputCP(previous);
+    return result;
+}

@@ -1,0 +1,131 @@
+#include "rtc/Session.h"
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace tv {
+// 只驱动测试夹具的私有窗口，使用生产会话的二进制回调，不访问系统输入设备。
+struct AppInputTestAccess {
+    static void packet(Session& s, std::initializer_list<uint8_t> bytes) {
+        Session::onDataChannelMessageCb(&s, bytes.begin(), bytes.size());
+    }
+    static bool isolated(Session& s) { return s.windowInput_ && !s.textFocus_; }
+    // 测试不启动编码器，显式模拟首帧已发送；首帧之前的输入应被丢弃。
+    static void firstFrame(Session& s) { s.windowReady_ = true; }
+    static void close(Session& s) { s.closeSession(); }
+};
+}
+
+using namespace tv;
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %d %s\n", __LINE__, #x); return 1; } } while(0)
+
+// 用子进程的两个真实 HWND 检查授权边界；无须采集桌面，也不依赖浏览器和 GPU。
+int wmain(int argc, wchar_t** argv) {
+    CHECK(argc == 2 || argc == 3);
+    const bool sdl = argc == 3;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    SECURITY_ATTRIBUTES attrs{sizeof(attrs), nullptr, TRUE};
+    HANDLE readPipe, writePipe;
+    CHECK(CreatePipe(&readPipe, &writePipe, &attrs, 0));
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+    PROCESS_INFORMATION process{};
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = writePipe;
+    std::wstring command = L"\"" + std::wstring(argv[1]) + L"\"";
+    if (sdl) command += L" -B \"" + std::wstring(argv[2]) + L"\"";
+    CHECK(CreateProcessW(argv[1], command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &process));
+    CloseHandle(writePipe);
+    struct Cleanup {
+        PROCESS_INFORMATION pi;
+        HANDLE pipe;
+        ~Cleanup() {
+            if (WaitForSingleObject(pi.hProcess, 500) == WAIT_TIMEOUT) TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(pipe);
+        }
+    } cleanup{process, readPipe};
+    auto line = [&] {
+        std::string value;
+        const auto deadline = GetTickCount64() + 4000;
+        while (GetTickCount64() < deadline) {
+            DWORD n = 0;
+            if (!PeekNamedPipe(readPipe, nullptr, 0, nullptr, &n, nullptr)) break;
+            if (!n) { Sleep(5); continue; }
+            char c;
+            if (!ReadFile(readPipe, &c, 1, &n, nullptr) || !n || c == '\n') break;
+            if (c != '\r') value += c;
+        }
+        std::printf("%s\n", value.c_str());
+        return value;
+    };
+    auto create = [](UINT_PTR raw) {
+        Display d{};
+        d.window = reinterpret_cast<HWND>(raw);
+        d.target = WindowTarget::bind(d.window);
+        if (d.target) d.target->frame(d.bounds);
+        return d;
+    };
+    Rtc rtc;
+    using Control = AppInputTestAccess;
+    UINT_PTR editor{}, game{};
+    if (sdl) {
+        // SDL 使用自己的按键状态表。检查按键持续期间确实推动游戏，而且断开能恢复松开状态。
+        CHECK(std::sscanf(line().c_str(), "ready %llu", &game) == 1);
+        auto display = create(game);
+        CHECK(display.target && display.target->valid());
+        DWORD pid = 0;
+        CHECK(GetWindowThreadProcessId(display.window, &pid) && pid == process.dwProcessId);
+        Session session(rtc, display, 60, 4000000);
+        Control::firstFrame(session);
+        Control::packet(session, {5,0,0,4,'K','e','y','D'});
+        CHECK(line() == "start 36");
+        Sleep(250);
+        Control::close(session);
+        int position = 0;
+        CHECK(std::sscanf(line().c_str(), "stop %d", &position) == 1 && position > 36);
+        CHECK(PostMessageW(display.window, WM_CLOSE, 0, 0));
+        CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
+        return 0;
+    }
+    CHECK(std::sscanf(line().c_str(), "ready %llu %llu", &editor, &game) == 2);
+    const auto a = create(editor), b = create(game);
+    CHECK(a.target && b.target && a.target->valid() && b.target->valid());
+    CHECK(!a.target->contains(b.window) && !b.target->contains(a.window));
+    CHECK(!WindowTarget::bind(GetDesktopWindow()));
+    const HWND field = FindWindowExW(a.window, nullptr, L"Edit", nullptr);
+    CHECK(field && a.target->contains(field) && !WindowTarget::bind(field));
+    Session editorSession(rtc, a, 60, 4000000), gameSession(rtc, b, 60, 4000000);
+    CHECK(Control::isolated(editorSession) && Control::isolated(gameSession));
+    CHECK(!editorSession.switchDisplay(b, {}, {}));
+    auto click = [](Session& session, uint8_t sequence) {
+        Control::packet(session, {2,0,0,0,128,0,128,sequence,0,0,0});
+        Control::packet(session, {3,0,0,0,128,0,128,uint8_t(sequence+1),0,0,0});
+    };
+    click(gameSession, 1);
+    Control::firstFrame(editorSession);
+    Control::firstFrame(gameSession);
+    click(editorSession, 1);
+    Control::packet(editorSession, {7,7,0,'a',0xe8,0xbf,0x9c,0xe7,0xa8,0x8b});
+    CHECK(line() == "text-ok");
+    click(gameSession, 1);
+    CHECK(line() == "click 320 180");
+    Control::packet(gameSession, {5,0,0,4,'K','e','y','D'});
+    CHECK(line() == "start 40");
+    Sleep(120);
+    Control::close(gameSession);
+    auto released = line();
+    CHECK(released.starts_with("stop ") && released != "stop 40");
+    CHECK(SetWindowPos(b.window, nullptr, 75, 90, 800, 480, SWP_NOACTIVATE | SWP_NOZORDER));
+    Session next(rtc, b, 60, 4000000);
+    Control::firstFrame(next);
+    click(next, 3);
+    CHECK(line() == "click 400 240");
+    CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0));
+    for (int i = 0; i < 100 && a.target->valid(); ++i) Sleep(10);
+    CHECK(!a.target->valid() && b.target->valid());
+    click(editorSession, 5);
+    CHECK(PostMessageW(b.window, WM_CLOSE, 0, 0));
+    CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
+    CHECK(!b.target->valid());
+    return 0;
+}

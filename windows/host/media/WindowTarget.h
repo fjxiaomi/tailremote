@@ -1,0 +1,27 @@
+#pragma once
+#include <windows.h>
+#include <memory>
+#include <string>
+
+namespace tv {
+// 一次本地授权只对应一个顶层窗口实例，窗口销毁后禁止自动跟随同名程序或复用的句柄。
+class WindowTarget final {
+public:
+    static std::shared_ptr<WindowTarget> bind(HWND window);
+    ~WindowTarget();
+    WindowTarget(const WindowTarget&) = delete;
+    WindowTarget& operator=(const WindowTarget&) = delete;
+    HWND handle() const { return window_; }
+    bool valid() const;
+    bool contains(HWND child) const;
+    // 返回与 WGC 对齐的物理像素外框，不能用含透明缩放边缘的普通窗口矩形替代。
+    bool frame(RECT& bounds) const;
+private:
+    WindowTarget(HWND window, DWORD pid, HANDLE process) : window_(window), pid_(pid), process_(process) {}
+    HWND window_;
+    DWORD pid_;
+    HANDLE process_;
+    // 窗口属性随 HWND 销毁；进程句柄同时防止 PID 回收造成授权漂移。
+    std::wstring marker_;
+};
+}

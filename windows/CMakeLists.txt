@@ -60,6 +60,7 @@ add_library(media STATIC
   host/media/SehGuard.c
   host/focus/TextFocusProbe.cpp
   host/media/WgcTrayBridge.cpp
+  host/media/WindowTarget.cpp
   host/media/Desktop.cpp
   host/media/DesktopCapture.cpp
   host/media/DesktopColor.cpp
@@ -70,11 +71,12 @@ add_library(media STATIC
 )
 target_sources(media INTERFACE $<TARGET_OBJECTS:noeh_stubs>)
 target_include_directories(media PUBLIC host host/json)
+target_compile_options(media PUBLIC /utf-8)
 target_compile_definitions(media PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
 if(MSVC)
   target_link_options(media PUBLIC $<$<NOT:$<CONFIG:Debug>>:/NODEFAULTLIB:libucrt.lib>)
 endif()
-target_link_libraries(media PUBLIC $<$<NOT:$<CONFIG:Debug>>:ucrt.lib> advapi32 uuid uiautomationcore d3d11 d3dcompiler dxgi shcore windowsapp mfplat mfuuid ole32 oleaut32 winmm)
+target_link_libraries(media PUBLIC dwmapi $<$<NOT:$<CONFIG:Debug>>:ucrt.lib> advapi32 uuid uiautomationcore d3d11 d3dcompiler dxgi shcore windowsapp mfplat mfuuid ole32 oleaut32 winmm)
 
 set(TAILRTC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(TAILRTC_DTLS_SERVER_ONLY ON CACHE BOOL "" FORCE)
@@ -85,6 +87,7 @@ add_subdirectory("../tailvision" "${CMAKE_CURRENT_BINARY_DIR}/tailvision")
 add_library(rtc STATIC
   host/json/Json.cpp
   host/input/Stylus.cpp
+  host/rtc/WindowInput.cpp
   host/rtc/Input.cpp
   host/rtc/RtcMedia.cpp
   host/rtc/Session.cpp
@@ -190,6 +193,18 @@ tv_add_version_rc(TailRemote "TailRemote" "TailRemote" "TailRemote.exe")
 target_include_directories(TailRemote PRIVATE host panel installer ../shared)
 target_link_libraries(TailRemote PRIVATE host comctl32 d2d1 dwrite uiautomationcore)
 
+# 将专用页面及现有二进制发送器一同打包，应用共享端无需启动全桌面服务。
+set(app_resources "${CMAKE_CURRENT_BINARY_DIR}/AppViewer.rc")
+configure_file(apps/Viewer.rc.in "${app_resources}" @ONLY NEWLINE_STYLE CRLF)
+add_executable(TailRemote.Apps apps/Main.cpp apps/AppServer.cpp "${app_resources}" Packaging/Icon.rc)
+# 在链接阶段移除桌面输入和安全序列能力，而不只是依靠运行时分支拦截。
+add_library(app_controls OBJECT host/rtc/Session.cpp host/rtc/Input.cpp host/input/Stylus.cpp)
+target_compile_definitions(app_controls PRIVATE TAILREMOTE_WINDOW_ONLY=1)
+target_include_directories(app_controls PRIVATE ../shared)
+target_link_libraries(app_controls PRIVATE rtc)
+target_link_libraries(TailRemote.Apps PRIVATE app_controls host comctl32)
+tv_add_version_rc(TailRemote.Apps "TailRemote Apps" "TailRemote.Apps" "TailRemote.Apps.exe")
+
 add_executable(tailremote-cli host/cli/CliMain.c)
 tv_add_version_rc(tailremote-cli "TailRemote CLI" "tailremote" "tailremote.com")
 target_compile_definitions(tailremote-cli PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
@@ -221,6 +236,14 @@ endif()
 option(TAILREMOTE_BUILD_TESTS "Build Windows unit tests" OFF)
 if(TAILREMOTE_BUILD_TESTS)
   enable_testing()
+  add_executable(app-share-fixture tests/app_share_fixture.cpp)
+  target_compile_options(app-share-fixture PRIVATE /utf-8)
+  target_compile_definitions(app-share-fixture PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(app-share-fixture PRIVATE user32 gdi32)
+  add_executable(test_app_input tests/test_app_input.cpp)
+  target_link_libraries(test_app_input PRIVATE app_controls host)
+  add_dependencies(test_app_input app-share-fixture)
+  add_test(NAME test_app_input COMMAND test_app_input $<TARGET_FILE:app-share-fixture>)
 
   add_executable(test_media_clock ../tests/media/media_clock_contract.c)
   target_include_directories(test_media_clock PRIVATE ../shared)
@@ -273,6 +296,10 @@ if(TAILREMOTE_BUILD_TESTS)
   set(Python3_FIND_STRATEGY LOCATION)
   set(Python3_FIND_REGISTRY NEVER)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  if(MSVC)
+    add_test(NAME test_app_binary COMMAND ${Python3_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_app_binary.py" "${CMAKE_LINKER}" $<TARGET_FILE:TailRemote.Apps>)
+  endif()
   add_test(NAME test_package_payload COMMAND ${Python3_EXECUTABLE}
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_package_payload.py" $<TARGET_FILE:test_lzma_bcj>)
 

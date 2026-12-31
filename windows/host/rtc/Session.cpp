@@ -46,15 +46,22 @@ bool Rtc::ensureHevcSupported() {
 
 Session::Session(Rtc& rtc, Display display, int fps, int maxBitrate, bool showCursor,
                  Input::InputSink inputSink, void* inputSinkCtx)
-    : rtc_(rtc), display_(std::move(display)), input_(display_.bounds, inputSink, inputSinkCtx),
+    : rtc_(rtc), display_(std::move(display)),
+      windowInput_(display_.target ? std::make_unique<WindowInput>(display_.target) : nullptr),
+      input_(display_.bounds, windowInput_ ? &WindowInput::receive : inputSink,
+             windowInput_ ? windowInput_.get() : inputSinkCtx, nullptr, nullptr, bool(windowInput_)),
       fps_(fps), maxBitrate_(maxBitrate),
       maxBitrateLimit_(std::max(kMinBitrateBps, maxBitrate)),
       lastTargetBitrate_(std::min(kDefaultBweStartBps, std::max(kMinBitrateBps, maxBitrate))),
       displayId_(display_.id) {
+#if defined(TAILREMOTE_WINDOW_ONLY)
+    // 专用进程即使收到错误的内部配置，也不建立桌面会话。
+    if (!windowInput_ || display_.window != display_.target->handle() || !display_.target->valid()) return;
+#endif
     double width = display_.bounds.right - display_.bounds.left;
     double height = display_.bounds.bottom - display_.bounds.top;
     stats->captureFps.store(fps, std::memory_order_relaxed);
-    stats->showCursor.store(showCursor, std::memory_order_relaxed);
+    stats->showCursor.store(!windowInput_ && showCursor, std::memory_order_relaxed);
     stats->maxBitrate = maxBitrate;
     startBitrate_ = std::clamp(int(width * height * fps * 0.06), 1500000, 16000000);
 
@@ -65,7 +72,7 @@ Session::Session(Rtc& rtc, Display display, int fps, int maxBitrate, bool showCu
     cfg.on_request_keyframe = &Session::onRequestKeyframeCb;
     cfg.on_target_bitrate = &Session::onTargetBitrateCb;
     cfg.on_datachannel_open = &Session::onDataChannelOpenCb;
-    textFocus_ = std::make_unique<TextFocusProbe>([this](const TextFocusFrame& frame) {
+    if (!windowInput_) textFocus_ = std::make_unique<TextFocusProbe>([this](const TextFocusFrame& frame) {
         if (!closed_.load(std::memory_order_acquire) && connected_.load(std::memory_order_acquire))
             sendBinary(frame.data(), frame.size());
     });
@@ -164,6 +171,8 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
     auto* self = static_cast<Session*>(ud);
     if (!data || len == 0 || self->closed_.load(std::memory_order_acquire)) return;
     self->peerEventCount_.fetch_add(1, std::memory_order_relaxed);
+    // 只有媒体开始发送后才允许在共享窗口上操作，防止尚未有画面时盲发输入。
+    if (self->windowInput_ && !self->windowReady_.load(std::memory_order_acquire)) return;
     if (data[0] >= TR_WIRE_OP_MOUSE_MOVE && data[0] <= TR_WIRE_OP_PEN) {
         self->input_.receiveBinary(data, len);
         if (self->textFocus_ &&
@@ -187,6 +196,9 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
         }
         return;
     }
+    // 应用端仅接受键鼠、文本和关键帧请求，不能触发系统安全序列。
+    if (self->windowInput_) return;
+#if !defined(TAILREMOTE_WINDOW_ONLY)
     if (msg == "sas") {
         const uint64_t now = GetTickCount64();
         uint64_t prev = self->lastSasReqMs_.load(std::memory_order_relaxed);
@@ -204,6 +216,7 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
         }
         return;
     }
+#endif
 }
 
 void Session::startVideoLocked(VideoCodec codec, H264Profile h264Profile, CaptureFitPolicy fitPolicy, bool hdr) {
@@ -229,6 +242,7 @@ void Session::startVideoLocked(VideoCodec codec, H264Profile h264Profile, Captur
             vf.rtp_timestamp_90khz = rtpTs90k;
             vf.is_keyframe = p.key ? 1 : 0;
             tailrtc_send_video_frame_ex(transport_, &vf);
+            if (windowInput_) windowReady_.store(true, std::memory_order_release);
         },
         [this](RECT b) { if (textFocus_) textFocus_->cancel(); input_.setBounds(b); },
         [this] { closeSession(); },
@@ -258,7 +272,7 @@ void Session::startVideoLocked(VideoCodec codec, H264Profile h264Profile, Captur
 }
 
 void Session::syncAudioLocked(bool wantAudio) {
-    if (wantAudio) {
+    if (wantAudio && !windowInput_) {
         if (!loopback_.running()) {
             loopback_.start([this](const uint8_t* opusData, size_t len, uint32_t rtpTs48k) {
                 if (closed_.load(std::memory_order_acquire) ||
@@ -434,7 +448,7 @@ bool Session::updateStream(std::optional<int> fps, std::optional<int> cap, std::
         stats->maxSize.store((uint64_t(maxSize->width) << 32) | uint32_t(maxSize->height), std::memory_order_release);
         stats->forceKeyFrame.store(true, std::memory_order_release);
     }
-    if (showCursor) stats->showCursor.store(*showCursor, std::memory_order_relaxed);
+    if (showCursor && !windowInput_) stats->showCursor.store(*showCursor, std::memory_order_relaxed);
     const int nextFps = fps.value_or(fps_), nextCap = cap.value_or(maxBitrate_);
     const bool nextSaver = dataSaver.value_or(dataSaver_);
     if (fps_ != nextFps || maxBitrate_ != nextCap || dataSaver_ != nextSaver)
@@ -446,6 +460,7 @@ bool Session::switchDisplay(Display display, std::optional<int> fps, std::option
                             std::optional<bool> showCursor,
                             std::optional<std::string> expectedDisplayId, std::optional<bool> dataSaver) {
     std::lock_guard lock(negotiation_);
+    if (windowInput_ || display.target) return false;
     if (closed_.load(std::memory_order_acquire) || !rateConfigured_) return false;
     if (expectedDisplayId && display_.id != *expectedDisplayId && display_.id != display.id) return true;
     VideoPipeline* vp = nullptr;

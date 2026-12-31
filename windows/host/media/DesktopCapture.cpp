@@ -121,7 +121,9 @@ void Desktop::resetCachedCaptureState() {
 }
 
 CaptureResult Desktop::captureFrame(unsigned timeout, bool showCursor, std::string* err) {
-    cursorShape_ = querySystemCursorShape();
+    // 窗口共享不传输本地用户在其他应用上产生的光标形状。
+    cursorShape_ = monitorCapture_ ? querySystemCursorShape() : "default";
+    if (!monitorCapture_ && !graphics_) return CaptureResult::Error;
     if (softwareGdiFallback_) {
         return captureSoftwareGdi(timeout, showCursor, err);
     }
@@ -167,7 +169,8 @@ CaptureResult Desktop::captureFrame(unsigned timeout, bool showCursor, std::stri
         captureTimeNs_ = graphics_->captureTimeNs();
         D3D11_TEXTURE2D_DESC desc{};
         texture->GetDesc(&desc);
-        if ((monitorCapture_ && (size.Width != bounds_.right - bounds_.left || size.Height != bounds_.bottom - bounds_.top)) ||
+        if (!monitorCapture_) windowSize_ = {size.Width, size.Height};
+        if (size.Width != bounds_.right - bounds_.left || size.Height != bounds_.bottom - bounds_.top ||
             int(desc.Width) != (bounds_.right - bounds_.left) || int(desc.Height) != (bounds_.bottom - bounds_.top)) {
             sizeMismatch = true;
             return;
