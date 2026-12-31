@@ -11,9 +11,9 @@ struct DirectConfig {
     static constexpr uint16_t kDefaultPort = 7444;
     bool enabled = false;
     uint16_t port = kDefaultPort;
-    // 随机模式下兼作短码，自定义模式下仅用于分享链接和 Cookie。
-    std::string token;
-    // 非空表示启用自定义码，只在本地配置中保存带盐校验值。
+    // 随机模式下 token 也是短码；自定义模式下仅用作分享凭据和派生盐，不用作会话 Cookie。
+    std::string token, deviceId, hostKey;
+    // 仅持久化授权码的校验值，不传给客户端。
     std::string customCodeHash;
 };
 
@@ -49,8 +49,8 @@ std::string resolveDirectHostIP(const std::string& hostHeader,
                                 const std::vector<DirectInterface>& active,
                                 const std::vector<DirectInterface>& linkLocal);
 std::string directBaseURL(const std::string& ip, uint16_t port);
-std::string directShareURL(const std::string& ip, uint16_t port, const std::string& token);
-std::string directQRURL(const std::string& ip, uint16_t port, const std::string& token);
+std::string directShareURL(const std::string& ip, const DirectConfig& cfg);
+std::string directQRURL(const std::string& ip, const DirectConfig& cfg);
 void writeDirectStatus(MutJsonVal out, const DirectConfig& cfg, const std::string& error, bool includeToken);
 MutJsonDoc directStatusDoc(const DirectConfig& cfg, const std::string& error, bool includeToken);
 

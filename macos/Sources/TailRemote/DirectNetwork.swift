@@ -2,6 +2,7 @@ import CommonCrypto
 import Darwin
 import Foundation
 import Security
+import Network
 
 struct DirectNetworkConfig: Equatable, Sendable {
     static let defaultPort: UInt16 = 7444
@@ -39,7 +40,11 @@ struct DirectNetworkConfig: Equatable, Sendable {
         self.enabled = enabled
         self.port = UInt16(port)
         self.token = token
-        self.customCodeHash = dict["customCodeHash"] as? String ?? ""
+        // 只有成对写入的分享凭据与校验值才属于自定义模式，不能把旧长令牌当成新凭据。
+        if let hash = dict["customCodeHash"] as? String, hash.utf8.count == 64, token.utf8.count == 32,
+           (token + hash).utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
+            self.customCodeHash = hash
+        }
     }
 
     static func isValidCode(_ code: String) -> Bool {
@@ -56,7 +61,7 @@ struct DirectNetworkConfig: Equatable, Sendable {
                                   Array(salt.utf8), salt.utf8.count, CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
                                   600_000, &bytes, 32)
         }
-        guard result == kCCSuccess else { return nil }
+        guard result == 0 else { return nil }
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -76,10 +81,15 @@ struct DirectNetworkConfig: Equatable, Sendable {
             }
             token = next
             customCodeHash = hash
-        } else if rotate || (enabled && token.isEmpty) {
+        } else if rotate || (enabled && customCodeHash.isEmpty && !Self.isShortToken(token)) {
             token = Self.generateToken()
             customCodeHash = ""
         }
+    }
+
+    // 分享路径不接受自定义码原文，点击链接后仍由服务器签发新会话。
+    func acceptsShareToken(_ candidate: String) -> Bool {
+        customCodeHash.isEmpty ? Self.tokenMatches(candidate, expected: token) : Self.constantTimeEqual(candidate, token)
     }
 
     func acceptsCode(_ code: String) -> Bool {
@@ -130,10 +140,7 @@ struct DirectNetworkConfig: Equatable, Sendable {
     }
 
     static func tokenMatches(_ candidate: String, expected: String) -> Bool {
-        if isShortToken(expected) {
-            return constantTimeEqual(normalizeShortCandidate(candidate), expected)
-        }
-        return constantTimeEqual(candidate, expected)
+        isShortToken(expected) && constantTimeEqual(normalizeShortCandidate(candidate), expected)
     }
 
     static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
@@ -174,13 +181,7 @@ enum DirectNetwork {
         if value.hasPrefix("["), value.hasSuffix("]") {
             value = String(value.dropFirst().dropLast())
         }
-        if value.lowercased().hasPrefix("::ffff:") {
-            let tail = String(value.dropFirst(7))
-            let parts = tail.split(separator: ".")
-            if parts.count == 4, parts.allSatisfy({ Int($0).map({ (0...255).contains($0) }) ?? false }) {
-                return tail
-            }
-        }
+        if let ip = IPv6Address(value), ip.isIPv4Mapped, let v4 = ip.asIPv4 { return v4.debugDescription }
         return value
     }
 
@@ -284,17 +285,12 @@ enum DirectNetwork {
     }
 
     static func shareURL(ip: String, port: UInt16, token: String) -> String {
-        if DirectNetworkConfig.isShortToken(token) {
-            return "http://\(ip):\(port)/t/\(token)"
-        }
-        return "http://\(ip):\(port)/?token=\(token)"
+        "http://\(ip):\(port)/t/\(token)"
     }
 
-    static func qrURL(ip: String, port: UInt16, token: String) -> String {
-        if DirectNetworkConfig.isShortToken(token) {
-            return "HTTP://\(ip):\(port)/T/\(token)"
-        }
-        return shareURL(ip: ip, port: port, token: token)
+    static func qrURL(ip: String, port: UInt16, token: String) -> String? {
+        let path = token.isEmpty ? "pair" : token
+        return "http://\(ip):\(port)/T/\(path)"
     }
 
     static func baseURL(ip: String, port: UInt16) -> String {

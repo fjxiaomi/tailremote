@@ -5,6 +5,16 @@
 #include <openssl/rand.h>
 #include <string.h>
 
+/* 分享凭据只能包含固定长度的十六进制字符，配置中还必须有对应的派生值。 */
+bool tr_direct_share_token_valid(const char *token) {
+    return token && strlen(token) == 32 && strspn(token, "0123456789abcdef") == 32;
+}
+
+bool tr_direct_stored_code_valid(const char *token, const char *hash) {
+    return tr_direct_share_token_valid(token) && hash && strlen(hash) == 64 &&
+           strspn(hash, "0123456789abcdef") == 64;
+}
+
 bool tr_direct_code_valid(const char *code) {
     return code && code[strspn(code, " \t\v\f")] && !strpbrk(code, "\r\n");
 }

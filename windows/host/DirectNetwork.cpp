@@ -182,10 +182,7 @@ std::string normalizeShortDirectCandidate(std::string_view candidate) {
 }
 
 bool directTokenMatches(std::string_view candidate, std::string_view expected) {
-    if (isShortDirectToken(expected)) {
-        return constantTimeEqual(normalizeShortDirectCandidate(candidate), expected);
-    }
-    return constantTimeEqual(candidate, expected);
+    return isShortDirectToken(expected) && constantTimeEqual(normalizeShortDirectCandidate(candidate), expected);
 }
 
 bool constantTimeEqual(std::string_view a, std::string_view b) {
@@ -194,6 +191,12 @@ bool constantTimeEqual(std::string_view a, std::string_view b) {
     for (size_t i = 0; i < a.size(); ++i)
         diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
     return diff == 0;
+}
+
+static bool hasCustomShareToken(const DirectConfig& cfg) {
+    constexpr auto hex = "0123456789abcdef";
+    return cfg.token.size() == 32 && cfg.token.find_first_not_of(hex) == std::string::npos &&
+           cfg.customCodeHash.size() == 64 && cfg.customCodeHash.find_first_not_of(hex) == std::string::npos;
 }
 
 DirectConfig parseDirectConfig(JsonVal root, bool tailscaleInstalled) {
@@ -208,6 +211,11 @@ DirectConfig parseDirectConfig(JsonVal root, bool tailscaleInstalled) {
     cfg.port = isValidDirectPort(port) ? static_cast<uint16_t>(port) : DirectConfig::kDefaultPort;
     cfg.token = sub.str("token");
     cfg.customCodeHash = sub.str("customCodeHash");
+    // 旧版长令牌仍需淘汰，仅允许与有效自定义码校验值一起保存的分享凭据。
+    if (!hasCustomShareToken(cfg)) {
+        cfg.customCodeHash.clear();
+        if (!isShortDirectToken(cfg.token)) cfg.token.clear();
+    }
     return cfg;
 }
 
@@ -392,18 +400,12 @@ std::string directBaseURL(const std::string& ip, uint16_t port) {
     return "http://" + ip + ":" + std::to_string(port);
 }
 
-std::string directShareURL(const std::string& ip, uint16_t port, const std::string& token) {
-    if (isShortDirectToken(token)) {
-        return "http://" + ip + ":" + std::to_string(port) + "/t/" + token;
-    }
-    return "http://" + ip + ":" + std::to_string(port) + "/?token=" + token;
+std::string directShareURL(const std::string& ip, const DirectConfig& cfg) {
+    return directBaseURL(ip, cfg.port) + "/t/" + (isShortDirectToken(cfg.token) || hasCustomShareToken(cfg) ? cfg.token : "pair");
 }
 
-std::string directQRURL(const std::string& ip, uint16_t port, const std::string& token) {
-    if (isShortDirectToken(token)) {
-        return "HTTP://" + ip + ":" + std::to_string(port) + "/T/" + token;
-    }
-    return directShareURL(ip, port, token);
+std::string directQRURL(const std::string& ip, const DirectConfig& cfg) {
+    return directBaseURL(ip, cfg.port) + "/T/" + (isShortDirectToken(cfg.token) || hasCustomShareToken(cfg) ? cfg.token : "pair");
 }
 
 void writeDirectStatus(MutJsonVal payload, const DirectConfig& cfg, const std::string& error, bool includeToken) {
@@ -417,10 +419,10 @@ void writeDirectStatus(MutJsonVal payload, const DirectConfig& cfg, const std::s
            .set("address", iface.address)
            .set("label", iface.label)
            .set("url", directBaseURL(iface.address, cfg.port));
-        if (includeToken && !cfg.token.empty()) {
-            auto share = directShareURL(iface.address, cfg.port, cfg.token);
+        if (includeToken && cfg.enabled) {
+            auto share = directShareURL(iface.address, cfg);
             row.set("shareUrl", share);
-            row.set("qrUrl", directQRURL(iface.address, cfg.port, cfg.token));
+            row.set("qrUrl", directQRURL(iface.address, cfg));
             shareUrls.push_back(std::move(share));
         }
     }

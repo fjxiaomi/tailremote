@@ -92,6 +92,8 @@ void printHelp() {
         "  tailremote direct set-token CODE   Set a custom Direct Network access code\n"
         "  tailremote direct off              Disable Direct Network listener\n"
         "  tailremote direct rotate-token     Generate a new Direct Network passcode\n"
+        "  tailremote direct trusted          List trusted devices\n"
+        "  tailremote direct revoke ID        Revoke a trusted device\n"
         "  tailremote display add [--width W] [--height H] [--hidpi]\n"
         "                                     Create or resize the virtual display\n"
         "  tailremote display remove          Remove the virtual display\n"
@@ -184,7 +186,7 @@ std::optional<int> parseIntStrict(std::string_view s) {
 
 int runDirect(const std::vector<std::string>& args) {
     if (args.size() < 3) {
-        return fail("Usage: tailremote direct on [--port N] [--token CODE] | off | set-token CODE | rotate-token");
+        return fail("Usage: tailremote direct on [--port N] [--token CODE] | off | set-token CODE | rotate-token | trusted | revoke ID");
     }
     const std::string& action = args[2];
     auto payloadDoc = MutJsonDoc::object();
@@ -192,6 +194,17 @@ int runDirect(const std::vector<std::string>& args) {
     std::optional<int> setPort;
     bool rotateToken = false;
     std::optional<std::string> customCode;
+    if (action == "trusted" || action == "revoke") {
+        bool remove = action == "revoke";
+        if (remove && (args.size() != 4 || !settings::isValidLocalKey(args[3])))
+            return fail("Usage: tailremote direct revoke ID");
+        std::wstring path = L"/api/direct/credentials";
+        if (remove) path += L"/" + i18n::toWide(args[3]);
+        auto result = localApi(remove ? L"DELETE" : L"GET", path.c_str());
+        if (result.status != 200) return fail("Could not access trusted device.");
+        if (!remove) std::puts(result.body.c_str());
+        return 0;
+    }
     if (action == "on") {
         setEnabled = true;
         payloadDoc.root().set("enabled", true);
@@ -255,7 +268,7 @@ int runDirect(const std::vector<std::string>& args) {
             if (!ifaces.empty()) {
                 std::fputs("URLs:\n", stdout);
                 for (const auto& iface : ifaces) {
-                    auto u = directShareURL(iface.address, cfg.port, cfg.token);
+                    auto u = directShareURL(iface.address, cfg);
                     std::fprintf(stdout, "  - %s\n", u.c_str());
                 }
             }
