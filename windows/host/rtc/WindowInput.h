@@ -1,6 +1,7 @@
 #pragma once
 #include "media/WindowTarget.h"
 #include <array>
+#include <chrono>
 
 namespace tv {
 // 仅向已授权窗口的消息队列投递事件，不改变系统光标、键盘状态、焦点或输入桌面。
@@ -19,6 +20,8 @@ private:
     UINT clickMessage(HWND dest, UINT down, WORD mask, POINT point);
     std::shared_ptr<WindowTarget> target_;
     const bool winit_; // 仅对工作台主客户区补送指针位置，不改变游戏层和标准控件的消息序列。
+    // 记录上次工作台按下的投递时间，仅用于同一网络批次中连续到达的极短点击。
+    std::chrono::steady_clock::time_point lastWorkbenchPress_{};
     POINT point_{}; // 以视频外框为基准的无符号 16 位比例坐标，不是系统绝对坐标。
     HWND focused_ = nullptr;
     HWND drag_ = nullptr;

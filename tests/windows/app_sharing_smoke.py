@@ -154,6 +154,77 @@ def check_embedded(cdp, js, session, event, mobile, hosted=None):
     print('PASS: 嵌入渲染层下的点击和按键', '手机触摸' if mobile else '电脑鼠标', flush=True)
 
 
+def iced_window(stack, exe):
+    """只连接本次创建的 Iced 实例，不枚举或操作实际工作台的内容。"""
+    user = ctypes.windll.user32
+    user.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    proc = subprocess.Popen([exe], stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+    stack.callback(stop, proc)
+    found = []
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd, _):
+        pid = wintypes.DWORD()
+        user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == proc.pid:
+            title = ctypes.create_unicode_buffer(128)
+            user.GetWindowTextW(hwnd, title, len(title))
+            if title.value == 'TailRemote Iced Regression':
+                found.append(hwnd)
+                return False
+        return True
+    def ready():
+        assert proc.poll() is None
+        user.EnumWindows(visit, 0)
+        return found
+    hwnd = wait_for(ready)[0]
+    # 让物理鼠标留在窗口外，触发 Winit 的异步离开通知，不主动改变焦点或鼠标位置。
+    cursor = wintypes.POINT()
+    assert user.GetCursorPos(ctypes.byref(cursor)), '请在已解锁的交互桌面运行浏览器测试'
+    rect = wintypes.RECT()
+    assert user.GetWindowRect(hwnd, ctypes.byref(rect))
+    span = rect.right - rect.left
+    left = 10 if cursor.x > span+20 else max(cursor.x+32, user.GetSystemMetrics(0)-span-10)
+    assert user.SetWindowPos(hwnd, 0, left, 32, 0, 0, 0x11)
+    user.ShowWindow(hwnd, 4)
+    wait_for(lambda: user.IsWindowVisible(hwnd))
+    return hwnd, lines(proc)
+
+
+def check_iced(cdp, js, session, hwnd, event, mobile):
+    """检查真正由 Iced 按钮触发的回调，而不以窗口收到了鼠标消息作为成功依据。"""
+    user = ctypes.windll.user32
+    bounds, origin = wintypes.RECT(), wintypes.POINT()
+    assert ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(bounds), ctypes.sizeof(bounds)) == 0
+    assert user.ClientToScreen(hwnd, ctypes.byref(origin))
+    dpi = user.GetDpiForWindow(hwnd) / 96
+    width, height = bounds.right - bounds.left, bounds.bottom - bounds.top
+    left, top, vw, vh = js("""(() => {
+        const v=document.querySelector('video'), r=v.getBoundingClientRect();
+        const scale=Math.min(r.width/v.videoWidth,r.height/v.videoHeight);
+        const w=v.videoWidth*scale,h=v.videoHeight*scale;
+        return [r.left+(r.width-w)/2,r.top+(r.height-h)/2,w,h];
+    })()""")
+    for i, index in enumerate([0,1,2,2,1,0]*3, start=1):
+        pt = wintypes.POINT()
+        assert user.GetForegroundWindow() != hwnd and user.GetCursorPos(ctypes.byref(pt))
+        assert not user.PtInRect(ctypes.byref(bounds), pt), '测试时本地鼠标应位于夹具窗口外'
+        x = left + (origin.x - bounds.left + (110+190*index)*dpi) * vw/width
+        y = top + (origin.y - bounds.top + 55*dpi) * vh/height
+        if mobile:
+            cdp.call('Input.dispatchTouchEvent', {'type':'touchStart','touchPoints':[{'x':x,'y':y}]},session)
+            time.sleep(.08)
+            cdp.call('Input.dispatchTouchEvent', {'type':'touchEnd','touchPoints':[]},session)
+        else:
+            cdp.call('Input.dispatchMouseEvent', {'type':'mouseMoved','x':x,'y':y},session)
+            time.sleep(.04)
+            for kind, buttons in [('mousePressed',1), ('mouseReleased',0)]:
+                cdp.call('Input.dispatchMouseEvent', {'type':kind,'x':x,'y':y,'button':'left','buttons':buttons,'clickCount':1},session)
+                time.sleep(.06)
+        button = ['Add', 'Details', 'Logs'][index]
+        assert event('clicked ') == f'clicked {button} {i}', (button, i)
+    print('PASS: 后台 Iced 三个真实按钮的 18 次回调', '触屏' if mobile else '鼠标', flush=True)
+
+
 def test_apps(build):
     with contextlib.ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
@@ -173,6 +244,11 @@ def test_apps(build):
             port = sock.getsockname()[1]
         embedded = '--embedded' in sys.argv
         mobile = '--mobile' in sys.argv
+        iced = '--iced' in sys.argv
+        if iced:
+            assert not embedded and not workbench
+            hwnd, iced_event = iced_window(stack, Path(sys.argv[sys.argv.index('--iced')+1]).resolve())
+            game = str(hwnd)
         if embedded:
             assert ctypes.windll.user32.SetWindowPos(int(game), 0, 20, 20, 1321, 756, 0x14)
             assert ctypes.windll.user32.PostMessageW(int(game), 0x8005, 1, 0)
@@ -269,9 +345,16 @@ def test_apps(build):
             actual = wait_for(frame, 25)
             if size:
                 assert tuple(actual) == size, (actual, size)
-            elif mobile:
+            elif mobile and not iced:
                 assert 0 < actual[0] <= 960 and 0 < actual[1] <= 540, actual
             return js, session
+        if iced:
+            js, sid = launch(urls[1], codes[1], None)
+            check_iced(cdp, js, sid, hwnd, iced_event, mobile)
+            js('document.querySelector("#quit").click()')
+            with contextlib.suppress(Exception):
+                cdp.call('Browser.close', timeout=2)
+            return
         if embedded or workbench:
             js, sid = launch(urls[1], codes[1], (1662, 952) if hosted else None)
             if hosted:

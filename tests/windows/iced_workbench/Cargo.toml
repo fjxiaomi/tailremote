@@ -1,0 +1,16 @@
+[package]
+name = "tailremote-iced-test"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# 与工作台的控件和事件循环版本一致。仅供可选兼容性测试，发布程序不依赖 Rust。
+[dependencies]
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "thread-pool"] }
+iced_winit = { version = "=0.14.1", default-features = false }
+iced_widget = { version = "=0.14.2", default-features = false }
+winit = { version = "=0.30.13", default-features = false }
+
+[profile.dev]
+debug = 0
+incremental = false

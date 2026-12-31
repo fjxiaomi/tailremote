@@ -37,7 +37,8 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(!embedded.shouldReopen(3100, true, false, false));
     CHECK(argc == 2 || argc == 3);
     const bool hosted = argc == 3 && !wcscmp(argv[2], L"--workbench");
-    const bool sdl = argc == 3 && !hosted;
+    const bool iced = argc == 3 && !wcscmp(argv[2], L"--iced");
+    const bool sdl = argc == 3 && !hosted && !iced;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SECURITY_ATTRIBUTES attrs{sizeof(attrs), nullptr, TRUE};
     HANDLE readPipe, writePipe;
@@ -84,6 +85,49 @@ int wmain(int argc, wchar_t** argv) {
     Rtc rtc;
     using Control = AppInputTestAccess;
     UINT_PTR editor{}, game{};
+    if (iced) {
+        // 只在刚创建的测试进程内查找 Iced 窗口，不通过标题匹配用户的其他程序。
+        HWND hwnd{};
+        for (unsigned i = 0; i < 200 && !hwnd; ++i) {
+            HWND candidate{};
+            while ((candidate = FindWindowExW(nullptr, candidate, L"Window Class", L"TailRemote Iced Regression"))) {
+                DWORD pid{};
+                if (GetWindowThreadProcessId(candidate, &pid) && pid == process.dwProcessId) { hwnd = candidate; break; }
+            }
+            if (!hwnd) Sleep(20);
+        }
+        CHECK(hwnd);
+        POINT cursor{};
+        const int left = GetCursorPos(&cursor) && cursor.x < 760 ? 800 : 10;
+        CHECK(SetWindowPos(hwnd, nullptr, left, 32, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE));
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        Sleep(350);
+        auto display = create(UINT_PTR(hwnd));
+        CHECK(display.target && display.target->usesWinit());
+        Session session(rtc, display, 30, 4000000);
+        Control::firstFrame(session);
+        const auto frame = display.bounds;
+        const auto dpi = GetDpiForWindow(hwnd);
+        uint8_t seq = 0;
+        constexpr int order[] = {0, 1, 2, 2, 1, 0};
+        constexpr const char* actions[] = {"Add", "Details", "Logs"};
+        for (int i = 0; i < 48; ++i) {
+            const int button = order[i % 6];
+            POINT p{MulDiv(110 + button*190, dpi, 96), MulDiv(55, dpi, 96)};
+            CHECK(ClientToScreen(hwnd, &p) && GetForegroundWindow() != hwnd);
+            const int x = MulDiv(p.x-frame.left, 65535, frame.right-frame.left-1);
+            const int y = MulDiv(p.y-frame.top, 65535, frame.bottom-frame.top-1);
+            // 既覆盖点击同一按钮，也覆盖触屏端快速连续按下、释放而没有前置悬停的情况。
+            for (uint8_t op : {2, 3}) {
+                Control::packet(session, {op,0,0,uint8_t(x),uint8_t(x>>8),uint8_t(y),uint8_t(y>>8),++seq,0,0,0});
+                if (op == 2 && i % 2) Sleep(60);
+            }
+            CHECK(line() == std::string("clicked ") + actions[button] + " " + std::to_string(i+1));
+        }
+        CHECK(PostMessageW(hwnd, WM_CLOSE, 0, 0));
+        CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
+        return 0;
+    }
     if (sdl) {
         // SDL 使用自己的按键状态表。检查按键持续期间确实推动游戏，而且断开能恢复松开状态。
         CHECK(std::sscanf(line().c_str(), "ready %llu", &game) == 1);

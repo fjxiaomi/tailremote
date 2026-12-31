@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <algorithm>
 
 namespace {
@@ -14,9 +15,30 @@ unsigned localClicks = 0;
 int x = 40;
 bool moving = false;
 // 工作台主界面按最后一次有效移动定位，离开后清空悬停状态，但仍会过滤重复坐标。
-bool workbench = false, pointerInside = false, pointerKnown = false, pressed = false;
+bool workbench = false, pointerKnown = false, pressed = false;
 LPARAM pointerPosition = -1;
 bool sidebarActive = false;
+
+// Iced 并不在收到按钮消息时立即命中测试；它在一轮事件分发结束时统一使用当时的指针位置。
+// 即使按钮本身的坐标正确，后续离开消息也可能让同一批按下和抬起全部失效。
+struct PendingButton { bool down; LPARAM location; };
+std::vector<PendingButton> pendingButtons;
+void flushWorkbench() {
+    for (auto [down, location] : pendingButtons) {
+        const bool hit = pointerKnown && pointerPosition == location;
+        if (down) {
+            pressed = hit;
+        } else {
+            if (pressed && hit) {
+                sidebarActive = !sidebarActive;
+                InvalidateRect(game, nullptr, FALSE);
+                std::printf("click %d %d\n", int(LOWORD(location)), int(HIWORD(location)));
+            } else std::puts("missed-click");
+            pressed = false;
+        }
+    }
+    pendingButtons.clear();
+}
 
 // 从真实窗口所在的 UI 线程连续观测本地焦点和光标，只报告是否变化，不记录用户信息。
 struct LocalObserver {
@@ -120,42 +142,30 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         break;
     case WM_MOUSEMOVE:
         if (workbench && hwnd == game) {
-            if (!pointerInside) {
-                pointerInside = true;
-                // 本机鼠标不在后台窗口上时，模拟系统对跟踪请求异步回送离开事件。
-                PostMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
-            }
             if (pointerPosition != l) pointerKnown = true;
             pointerPosition = l;
         }
         return 0;
     case WM_MOUSELEAVE:
-        if (hwnd == game) pointerInside = pointerKnown = false;
+        if (hwnd == game) pointerKnown = false;
         return 0;
     case WM_APP + 6:
         // 测试线程以此消息为屏障，确保离开事件确实发生在按下与抬起之间。
         if (workbench && hwnd == game) {
-            pointerInside = pointerKnown = false;
+            pointerKnown = false;
+            flushWorkbench();
             std::puts(pressed ? "pressed-left" : "missed-press");
         }
         return 0;
     case WM_LBUTTONUP:
-        if (workbench && hwnd == game) {
-            if (pressed && pointerKnown && pointerPosition == l) {
-                // 让浏览器验证工作台自身也能独立刷新，而不只是收到了点击消息。
-                sidebarActive = !sidebarActive;
-                InvalidateRect(hwnd, nullptr, FALSE);
-                std::printf("click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
-            } else std::puts("missed-click");
-            pressed = false;
-        }
+        if (workbench && hwnd == game) pendingButtons.push_back({false, l});
         return 0;
     case WM_LBUTTONDBLCLK:
         if (hwnd == game) std::puts("double");
         return 0;
     case WM_LBUTTONDOWN:
         if (hwnd == local && l == MAKELPARAM(16, 32)) ++localClicks;
-        if (hwnd == game && workbench) pressed = pointerKnown && pointerPosition == l;
+        if (hwnd == game && workbench) pendingButtons.push_back({true, l});
         else if (hwnd == game) std::printf("click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
         if (hwnd == renderer) std::printf("render-click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
         return 0;
@@ -290,6 +300,12 @@ int main(int argc, char** argv) {
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+        // 固定复现后台光标离开的时序：重绘会立即提交这一批按钮；否则到下一次时钟
+        // 边界时先失去光标，再统一处理。真实系统队列时序由可选的 Iced 测试覆盖。
+        if (workbench && msg.hwnd == game && !pendingButtons.empty()) {
+            if (msg.message == WM_TIMER) pointerKnown = false;
+            if (msg.message == WM_PAINT || msg.message == WM_TIMER) flushWorkbench();
+        }
     }
     if (job) CloseHandle(job);
     return 0;

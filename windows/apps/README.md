@@ -109,3 +109,13 @@ python -B -X utf8 tests/windows/app_sharing_smoke.py "$build\Release" --embedded
 python -B -X utf8 tests/windows/app_sharing_smoke.py "$build\Release" --workbench
 python -B -X utf8 tests/windows/app_sharing_smoke.py "$build\Release" --workbench --mobile
 ```
+
+可选的 Iced 兼容测试使用和工作台相同版本的 `iced_widget`、`iced_winit` 与 `winit`。需要 Rust 2024 工具链，仅用于构建测试窗口，不随共享主机发布。测试窗口以非激活方式显示，检查三个按钮的实际回调和次数，而不是只检查 Windows 消息是否投递成功。第一项直接走本地输入回调，后两项需要桌面保持解锁，且本地鼠标留在测试窗口外。
+
+```powershell
+cargo build --manifest-path tests/windows/iced_workbench/Cargo.toml --target-dir "$build\iced-test"
+$iced = "$build\iced-test\debug\tailremote-iced-test.exe"
+& "$build\Release\test_app_input.exe" $iced --iced
+python -B -X utf8 tests/windows/app_sharing_smoke.py "$build\Release" --iced $iced
+python -B -X utf8 tests/windows/app_sharing_smoke.py "$build\Release" --iced $iced --mobile
+```

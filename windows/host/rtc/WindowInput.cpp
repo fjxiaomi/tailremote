@@ -1,5 +1,6 @@
 #include "WindowInput.h"
 #include <cstdlib>
+#include <thread>
 
 namespace tv {
 void WindowInput::receive(void* context, UINT count, const INPUT* events) {
@@ -135,6 +136,12 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
         buttons_ &= ~mask;
         if (!buttons_) drag_ = nullptr;
     }
+    // 触屏端可能把按下、抬起合并在一个网络批次。给前一次跟踪产生的离开通知留出
+    // 最多 2 毫秒的处理间隔，然后重新校验目标。正常点击、断线释放及游戏输入不等待。
+    if (up && (flags & MOUSEEVENTF_MOVE) && winit_ && dest == target_->handle()) {
+        const auto earliest = lastWorkbenchPress_ + std::chrono::milliseconds(2);
+        if (std::chrono::steady_clock::now() < earliest) std::this_thread::sleep_until(earliest);
+    }
     if (!up && (!visible || !interactive(dest))) return;
     if (up && !target_->contains(dest)) return;
     // 只读取该会话的左右 Ctrl 和 Shift 扫描码，不借用本机键盘的实时状态。
@@ -148,22 +155,33 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
     const LPARAM location = MAKELPARAM(client.x, client.y);
     // 目标已隐藏或被对话框禁用时，仍应允许原按键抬起，但不能继续发送移动。
     const bool moveBeforeButton = mask && (flags & MOUSEEVENTF_MOVE) && (!up || (visible && interactive(dest)));
+    bool flushBatch = false;
     if (moveBeforeButton) {
         // Winit 过滤相同位置的移动；本地光标在别处时，离开通知又会清掉界面的悬停位置。
         // 仅对主客户区先补一个相邻像素的移动，再回到按钮精确位置。游戏和普通控件
         // 仍只收到一次真实移动。连发期间不重复执行窗口树查询，不改变系统指针及焦点。
         RECT bounds{};
-        const bool prime = winit_ && dest == target_->handle() && GetClientRect(dest, &bounds) &&
-                           bounds.right > 1 && PtInRect(&bounds, client);
+        flushBatch = winit_ && dest == target_->handle() && GetClientRect(dest, &bounds) &&
+                     bounds.right > 1 && PtInRect(&bounds, client);
         const WORD before = up ? state | mask : state & ~mask;
         if (!target_->contains(dest)) return;
-        if (prime) {
+        if (flushBatch) {
+            // 先结束上一次悬停的消息批次，避免它的离开通知与本次按键混在一起。
+            PostMessageW(dest, WM_PAINT, 0, 0);
             const LONG adjacent = client.x > 0 ? client.x - 1 : 1;
             PostMessageW(dest, WM_MOUSEMOVE, before, MAKELPARAM(adjacent, client.y));
         }
         if (!PostMessageW(dest, WM_MOUSEMOVE, before, location) && !up) return;
     } else if (!target_->contains(dest)) return;
-    if (PostMessageW(dest, msg, MAKEWPARAM(state, event.mouseData), location) && mask && !up) {
+    if (!PostMessageW(dest, msg, MAKEWPARAM(state, event.mouseData), location)) return;
+    // Iced 在一批消息结束时才用最后的指针位置判断按钮命中。后台窗口会收到异步
+    // WM_MOUSELEAVE，若它与按钮同批处理，按下和抬起都会被丢弃。紧跟一个重绘消息
+    // 让 Winit 提交当前批次，不重发点击、不改变窗口几何，也不等待对方 UI 线程。
+    if (flushBatch) {
+        PostMessageW(dest, WM_PAINT, 0, 0);
+        if (!up) lastWorkbenchPress_ = std::chrono::steady_clock::now();
+    }
+    if (mask && !up) {
         buttons_ |= mask;
         focused_ = drag_ = dest;
     }
