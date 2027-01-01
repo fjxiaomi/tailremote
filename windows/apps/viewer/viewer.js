@@ -37,10 +37,11 @@ function releaseInput() {
   buttons.clear();
 }
 
-// 只有主机确认了独立游戏层才提供直控选项。模式只改变游戏左键时序，不改变授权范围。
+// 只有主机确认了独立游戏层才提供列表和直控选项。模式只改变游戏左键时序，不改变授权范围。
 function syncGameMode(s) {
   if (s?.ready && s.hostedGame && s.channel.readyState === 'open') {
-    s.channel.send($('mode').value === 'direct' ? 'game-direct' : 'game-tap');
+    const mode = $('mode').value;
+    s.channel.send(mode === 'list' ? 'game-list' : mode === 'direct' ? 'game-direct' : 'game-tap');
   }
 }
 
@@ -238,11 +239,13 @@ $('login').onsubmit = async e => {
     s.hostedGame = result.hostedGame === true;
     const mode = $('mode');
     mode.querySelector('[value="game"]').textContent = s.hostedGame ? '游戏点选' : '游戏按键';
-    const direct = mode.querySelector('[value="direct"]');
-    if (s.hostedGame && !direct) mode.add(new Option('游戏直控', 'direct'));
-    if (!s.hostedGame && direct) {
-      if (mode.value === 'direct') modeChosen = false;
-      direct.remove();
+    for (const [value, label] of [['list', '列表点选'], ['direct', '游戏直控']]) {
+      const option = mode.querySelector(`[value="${value}"]`);
+      if (s.hostedGame && !option) mode.add(new Option(label, value));
+      if (!s.hostedGame && option) {
+        if (mode.value === value) modeChosen = false;
+        option.remove();
+      }
     }
     if (!modeChosen) mode.value = result.gameKeys ? 'game' : 'app';
     await pc.setRemoteDescription({ type: 'answer', sdp: result.sdp });

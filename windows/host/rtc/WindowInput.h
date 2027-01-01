@@ -13,8 +13,10 @@ namespace tv {
 class WindowInput {
 public:
     explicit WindowInput(std::shared_ptr<WindowTarget> target);
+    // 点选合并按下和抬起；列表模式将两者错开供逐帧读取；直控保留原始时序。
+    enum class GameMode { Tap, List, Direct };
     // 调用方先释放上一模式的按键。仅影响已获授权的托管游戏，不切换目标。
-    void setGameTap(bool enabled);
+    void setGameMode(GameMode mode);
     static void receive(void* context, UINT count, const INPUT* events);
 private:
     // 仅托管 SDL 左键需要区分点选和拖动。尚未确认的按下不计入 buttons_，取消时不能补发点击。
@@ -24,8 +26,9 @@ private:
         WORD modifiers;
         std::chrono::steady_clock::time_point deadline;
     };
-    void waitForHold(std::stop_token stop);
+    void waitForGesture(std::stop_token stop);
     void cancelGamePress();
+    void finishListTap();
     bool commitGamePress(bool tap);
     bool handlePendingGamePress(DWORD flags, POINT screen);
     void keyboard(const KEYBDINPUT& key);
@@ -53,11 +56,12 @@ private:
     // 前 256 个位置按物理扫描码（含 E0）隔离；后 256 个位置保留给没有扫描码的虚拟键。
     // 左右修饰键与两个回车键分别释放，避免另一个按键仍被按住时误清状态。
     std::array<HWND, 512> held_{};
-    // 输入回调与长按计时器只在此会话内部串行。等待线程最后创建、最先停止并回收。
-    bool gameTap_ = true; // 默认点选；直控模式不延迟任何按下事件。
-    std::optional<GamePress> gamePress_;
+    // 所有状态由本会话的互斥锁串行保护。两种等待互斥，线程最后创建、最先停止并回收。
+    GameMode gameMode_ = GameMode::Tap;
+    std::optional<GamePress> gamePress_;   // 尚未给游戏发按下，超时转长按，取消时丢弃。
+    std::optional<GamePress> listRelease_; // 浏览器已松手、游戏已收到按下，超时或退出时须补抬起。
     std::mutex gestureMutex_;
     std::condition_variable_any gestureChanged_;
-    std::jthread holdWorker_;
+    std::jthread gestureWorker_;
 };
 }

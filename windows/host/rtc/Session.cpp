@@ -190,9 +190,12 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
         self->input_.release();
         return;
     }
-    if (self->windowInput_ && (msg == "game-tap" || msg == "game-direct")) {
+    if (self->windowInput_ && (msg == "game-tap" || msg == "game-list" || msg == "game-direct")) {
+        // 先按旧模式释放，再切换后续手势的投递方式，避免切换中途出现半次按键。
+        using Mode = WindowInput::GameMode;
         self->input_.release();
-        self->windowInput_->setGameTap(msg == "game-tap");
+        self->windowInput_->setGameMode(msg == "game-list" ? Mode::List :
+                                        msg == "game-direct" ? Mode::Direct : Mode::Tap);
         return;
     }
     if (self->windowInput_ && msg == "refresh-window") {

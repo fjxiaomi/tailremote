@@ -9,6 +9,7 @@
 namespace tv {
 class Input {
 public:
+    // 仅窗口模式在释放全部按键后额外发送一次 (0, nullptr)，通知接收端结束异步手势。
     using InputSink = void (*)(void* ctx, UINT count, const INPUT* events);
     using PenSink = Stylus::PenSink;
 

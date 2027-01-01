@@ -4,27 +4,31 @@
 namespace tv {
 WindowInput::WindowInput(std::shared_ptr<WindowTarget> target)
     : target_(std::move(target)), winit_(target_->usesWinit()) {
-    if (target_->gameInput()) holdWorker_ = std::jthread([this](std::stop_token stop) { waitForHold(stop); });
+    if (target_->gameInput()) gestureWorker_ = std::jthread([this](std::stop_token stop) { waitForGesture(stop); });
 }
 
-// 长按不能依赖后续移动包，也不能在 WebRTC 收包线程中休眠。取消、换手势或退出均可唤醒等待。
-void WindowInput::waitForHold(std::stop_token stop) {
+// 长按和列表抬起共用计时线程，不在 WebRTC 收包线程休眠。换手势时必须重新读取截止时间。
+void WindowInput::waitForGesture(std::stop_token stop) {
     std::unique_lock lock(gestureMutex_);
-    while (gestureChanged_.wait(lock, stop, [this] { return gamePress_.has_value(); })) {
-        const auto deadline = gamePress_->deadline;
-        const bool changed = gestureChanged_.wait_until(lock, stop, deadline, [this, deadline] {
-            return !gamePress_ || gamePress_->deadline != deadline;
+    while (gestureChanged_.wait(lock, stop, [this] { return gamePress_ || listRelease_; })) {
+        const auto& pending = listRelease_ ? listRelease_ : gamePress_;
+        const auto deadline = pending->deadline;
+        const bool changed = gestureChanged_.wait_until(lock, stop, deadline, [&pending, deadline] {
+            return !pending || pending->deadline != deadline;
         });
         if (stop.stop_requested()) return;
-        if (!changed) commitGamePress(false);
+        if (changed) continue;
+        if (listRelease_) finishListTap();
+        else commitGamePress(false);
     }
 }
 
-void WindowInput::setGameTap(bool enabled) {
+void WindowInput::setGameMode(GameMode mode) {
     if (!target_->gameInput()) return;
     std::lock_guard lock(gestureMutex_);
     cancelGamePress();
-    gameTap_ = enabled;
+    finishListTap();
+    gameMode_ = mode;
 }
 
 void WindowInput::cancelGamePress() {
@@ -32,9 +36,24 @@ void WindowInput::cancelGamePress() {
     gestureChanged_.notify_one();
 }
 
+// 列表点选已经由用户松手确认。抬起前用松开状态恢复原行位置，避免按住移动变成滚动。
+// 游戏层变更时只向原授权窗口释放左键，不能补移动，也不能重新命中下方工作台。
+void WindowInput::finishListTap() {
+    if (!listRelease_) return;
+    const auto press = *listRelease_;
+    listRelease_.reset();
+    gestureChanged_.notify_one();
+    const HWND game = target_->gameInput();
+    const LPARAM position = MAKELPARAM(press.client.x, press.client.y);
+    RECT area{};
+    if (interactive(game) && target_->inputGameArea(area) && EqualRect(&area, &press.area))
+        post(game, WM_MOUSEMOVE, press.modifiers, position);
+    post(game, WM_LBUTTONUP, press.modifiers, position);
+}
+
 // 旧版 SDL 在后台收到移入后可能用本地指针重新计算离开位置。若此时左键已按下，
-// 列表会把这次偏移当作拖动。点选时按同一客户区坐标连续投递定位、按下、抬起，
-// 中间不再插入带 MK_LBUTTON 的移动。超过阈值的拖动和长按则只补发起点，继续正常捕获。
+// 列表会把这次偏移当作拖动。默认点选连续投递定位、按下、抬起，列表模式则异步抬起。
+// 两种点选都不投递带 MK_LBUTTON 的移动；拖动和长按只补发起点，继续正常捕获。
 bool WindowInput::commitGamePress(bool tap) {
     const auto press = *gamePress_;
     cancelGamePress();
@@ -45,8 +64,16 @@ bool WindowInput::commitGamePress(bool tap) {
     const UINT down = clickMessage(game, WM_LBUTTONDOWN, MK_LBUTTON, press.client);
     if (!target_->contains(game) || !PostMessageW(game, WM_MOUSEMOVE, press.modifiers, position) ||
         !PostMessageW(game, down, press.modifiers | MK_LBUTTON, position)) return false;
-    const bool released = tap && PostMessageW(game, WM_LBUTTONUP, press.modifiers, position);
     focused_ = game;
+    if (tap && gameMode_ == GameMode::List) {
+        // 同一批消息内按下再松开，逐帧查询左键的列表可能一帧都读不到按下。
+        // 仅在真实松手后启动短按，不占用浏览器的拖动状态，也不影响工作台按钮。
+        listRelease_ = press;
+        listRelease_->deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(75);
+        gestureChanged_.notify_one();
+        return true;
+    }
+    const bool released = tap && PostMessageW(game, WM_LBUTTONUP, press.modifiers, position);
     if (!released) {
         buttons_ |= MK_LBUTTON;
         drag_ = game;
@@ -67,8 +94,8 @@ bool WindowInput::handlePendingGamePress(DWORD flags, POINT screen) {
         cancelGamePress();
         return true;
     }
-    // 容忍触摸和鼠标的轻微抖动，按下时的行才是要选择的行。
-    constexpr int slop = 5;
+    // 手机缩放后数个屏幕像素就可能超过普通点击阈值。列表模式扩大容差，但仍按起点选行。
+    const int slop = gameMode_ == GameMode::List ? 12 : 5;
     const bool move = (flags & ~(MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)) == MOUSEEVENTF_MOVE;
     if ((up || move) && PtInRect(&press.area, screen) && std::abs(client.x - press.client.x) <= slop &&
         std::abs(client.y - press.client.y) <= slop) {
@@ -82,7 +109,19 @@ bool WindowInput::handlePendingGamePress(DWORD flags, POINT screen) {
 void WindowInput::receive(void* context, UINT count, const INPUT* events) {
     auto& self = *static_cast<WindowInput*>(context);
     std::lock_guard lock(self.gestureMutex_);
+    // 窗口输入流的释放屏障：清掉未确认的手势，并结束浏览器端已松开的短按。
+    if (!count) {
+        self.cancelGamePress();
+        self.finishListTap();
+        return;
+    }
     for (UINT i = 0; i < count; ++i) {
+        if (self.listRelease_) {
+            // 松手后很快移走鼠标不应把短按变为拖动。新按钮、按键或滚轮则先结束前一次操作。
+            if (events[i].type == INPUT_MOUSE && (events[i].mi.dwFlags &
+                ~(MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)) == MOUSEEVENTF_MOVE) continue;
+            self.finishListTap();
+        }
         if (events[i].type == INPUT_MOUSE) self.mouse(events[i].mi);
         if (events[i].type == INPUT_KEYBOARD) self.keyboard(events[i].ki);
     }
@@ -230,7 +269,7 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
     // 只有滚轮消息要求屏幕坐标，其余鼠标消息使用命中控件客户区坐标。
     POINT client = screen;
     if (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL && !ScreenToClient(dest, &client)) return;
-    if (gameTap_ && msg == WM_LBUTTONDOWN && !buttons_ && dest == target_->gameInput()) {
+    if (gameMode_ != GameMode::Direct && msg == WM_LBUTTONDOWN && !buttons_ && dest == target_->gameInput()) {
         RECT area{};
         if (!target_->inputGameArea(area) || !PtInRect(&area, screen)) return;
         gamePress_ = GamePress{client, area, WORD(state & ~MK_LBUTTON),

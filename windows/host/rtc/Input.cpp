@@ -326,6 +326,8 @@ void Input::receiveBinary(const uint8_t* data, size_t len) {
 void Input::releaseLocked() {
     stylus_.release();
     tr_input_state_release_all(&state_, &kStateOps, this);
+    // 浏览器已松手的延时点选不在协议按键表里，切换、取消和断线时还要清空窗口侧的等待。
+    if (windowOnly_ && sink_) sink_(sinkCtx_, 0, nullptr);
     wheelX_ = 0.0;
     wheelY_ = 0.0;
     magnifyAccum_ = 0.0;
