@@ -78,11 +78,15 @@ def check(build, mobile):
             wait_for(probe, 9)
 
         def click(x, y):
+            """把测试画面上的位置换算成浏览器坐标，工具栏控件则直接使用其中心点。"""
             left, top, scale = js("""(() => {
                 const r=document.querySelector('video').getBoundingClientRect(), s=Math.min(r.width/640,r.height/360);
                 return [r.left+r.width/2-320*s,r.top+r.height/2-180*s,s];
             })()""")
-            point = {'x':left+x*scale, 'y':top+y*scale}
+            click_viewport(left+x*scale, top+y*scale)
+
+        def click_viewport(x, y):
+            point = {'x':x, 'y':y}
             if mobile:
                 cdp.call('Input.dispatchTouchEvent', {'type':'touchStart','touchPoints':[point]}, sid)
                 time.sleep(.08)
@@ -109,14 +113,35 @@ def check(build, mobile):
             response = event(f'client-click {index} ').split()
             assert abs(int(response[2])-180)<=2 and abs(int(response[3])-110)<=2, response
 
+        def toggle_right(enabled):
+            """用真实点击切换，检查按钮在窄屏上没有被视频或其他控件遮住。"""
+            x, y = js("""(() => {
+                const r=document.querySelector('#rightMode').getBoundingClientRect();
+                return [r.left+r.width/2,r.top+r.height/2];
+            })()""")
+            click_viewport(x, y)
+            wait_for(lambda: js("document.querySelector('#rightMode').getAttribute('aria-checked')") == str(enabled).lower(), 3)
+
         frame(0)
         first = sidebar(35, 1)
         canvas_click(1)
+        toggle_right(True)
+        for x in (280, 340):
+            click(x, 180)
+            event('right-down 1')
+            event('right-up 1')
+        toggle_right(False)
+        canvas_click(1)
+        print('PASS: 右键模式连续点击两次、关闭后恢复左键', '触屏' if mobile else '鼠标', flush=True)
         # 按住旧客户端的按键再换窗，释放必须送给原目标，不能传给新目标。
         js("document.querySelector('video').dispatchEvent(new KeyboardEvent('keydown',{code:'KeyD',key:'d'}))")
         event('render-down')
-        second = sidebar(100, 2)
-        event('render-up')
+        click(60, 100)
+        event('click ')
+        # 旧游戏线程释放按键与工作台启动第二个进程并行，两条回执顺序不固定。
+        receipts = [event(''), event('')]
+        assert 'render-up' in receipts and any(line.startswith('active 2 ') for line in receipts), receipts
+        second = int(next(line for line in receipts if line.startswith('active 2 ')).split()[-1])
         js("document.querySelector('video').dispatchEvent(new KeyboardEvent('keyup',{code:'KeyD',key:'d'}))")
         canvas_click(2)
         assert sidebar(35, 1) == first

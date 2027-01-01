@@ -36,7 +36,11 @@
         <strong id="name"></strong>
         <select id="mode" aria-label="输入模式"><option value="app">应用输入</option><option value="game">游戏按键</option></select>
         <button id="refresh" aria-label="刷新画面" title="刷新画面"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button>
-        <button id="write">文字</button><button id="full">全屏</button><button id="quit">断开</button>
+        <button id="write">文字</button>
+        <button type="button" id="rightMode" role="switch" aria-checked="false" aria-label="右键模式" title="将画面内的轻触或左键点击改为右键点击">
+          <span>右键<span class="modeSuffix">模式</span></span><span class="track" aria-hidden="true"></span>
+        </button>
+        <button id="full">全屏</button><button id="quit">断开</button>
       </nav>
       <form id="composer" hidden><input placeholder="发送文字到当前控件" autocomplete="off" maxlength="1024" aria-label="远程文字"><button>发送</button><button type="button" id="cancel">取消</button></form>
     </section>

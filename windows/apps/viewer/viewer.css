@@ -89,6 +89,16 @@ nav, #composer {
 #stage :is(button, select):hover { background: #30405e }
 #name { margin-right: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 #name::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin: 0 10px 2px 4px; background: #46d6ac }
+/* 开关只占工具栏空间。滑块位置与高亮同时表示右键状态，避免遮挡画面。 */
+#stage #rightMode { display: inline-flex; align-items: center; gap: 8px; flex: none; touch-action: manipulation }
+#rightMode .track { width: 28px; height: 16px; padding: 2px; border-radius: 10px; background: #596984 }
+#rightMode .track::after {
+  content: ""; display: block; width: 12px; height: 12px; border-radius: 50%; background: white;
+  transition: transform .15s;
+}
+#stage #rightMode[aria-checked="true"] { background: #103d40; border-color: #329c8d; color: #97f5dc }
+#rightMode[aria-checked="true"] .track { background: #37c5a4 }
+#rightMode[aria-checked="true"] .track::after { transform: translateX(12px) }
 #stage #refresh { display: grid; place-items: center; padding: .6em }
 #stage #quit { color: #ffc6cd; background: #3b2432; border-color: #5a3447 }
 #stage #quit:hover { background: #5b3040 }
@@ -105,4 +115,17 @@ nav, #composer {
   #stage :is(button, select) { padding-inline: .5em }
   #stage #refresh { padding-inline: .35em }
   .security { font-size: 12px }
+}
+/* 平板与窄屏先给统计栏独立一行，手机保留开关和所有操作的触控区域。 */
+@media(max-width: 860px) {
+  nav { flex-wrap: wrap; row-gap: 6px }
+  #connection { flex: 0 0 100%; justify-content: center }
+}
+@media(max-width: 480px) {
+  #stage #rightMode { gap: 5px }
+  #rightMode .modeSuffix { display: none }
+}
+@media(max-width: 375px) {
+  nav { font-size: 13px; gap: 3px; padding-inline: 4px }
+  #stage nav :is(button, select) { padding-inline: .35em; min-height: 38px }
 }

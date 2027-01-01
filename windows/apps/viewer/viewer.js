@@ -12,7 +12,18 @@ $('app').textContent = $('name').textContent = app;
 let current = null;
 let modeChosen = false;
 const keys = new Set();
+// 保存物理按钮而非映射后的按钮，左右键同时按住时也能正确配对松手。
 const buttons = new Set();
+const rightMode = $('rightMode');
+
+// 只改变本次连接的远程指针，切换前结束旧手势，不修改本地鼠标或其他页面的状态。
+rightMode.onclick = () => {
+  if (!current?.ready) return;
+  releaseInput();
+  current.rightClick = !current.rightClick;
+  rightMode.setAttribute('aria-checked', String(current.rightClick));
+  video.focus();
+};
 
 // 会话租约只存在于当前页面内存，每次断开只释放本次协商成功的连接。
 function releaseLease(lease) {
@@ -48,6 +59,7 @@ function syncGameMode(s) {
 function close(s, message) {
   if (!s || s !== current) return;
   releaseInput();
+  rightMode.setAttribute('aria-checked', 'false');
   current = null;
   clearTimeout(s.timer);
   s.watchdog?.stop();
@@ -186,7 +198,7 @@ $('login').onsubmit = async e => {
   const pc = new RTCPeerConnection({ iceServers: [] });
   const channel = pc.createDataChannel('input');
   const mouse = pc.createDataChannel('mouse', { ordered: false, maxRetransmits: 0 });
-  const s = current = { pc, channel, send: inputSender(channel, mouse), ready: false };
+  const s = current = { pc, channel, send: inputSender(channel, mouse), ready: false, rightClick: false };
   $('join').disabled = true;
   $('status').textContent = '正在验证并连接…';
   s.timer = setTimeout(() => close(s, '连接超时，请检查窗口和网络。'), 20000);
@@ -280,7 +292,17 @@ for (const action of ['down','move','up']) {
       try { video.setPointerCapture(e.pointerId); } catch {}
       buttons.add(e.button);
     } else if (next === 'up' && !buttons.delete(e.button)) return;
-    send({ type: 'pointer', action: next, button: e.button, buttons: e.buttons, ...p });
+    // 轻触和鼠标左键都用按钮 0。将按下、拖动和松手统一映射到右键 2，其余键照常传递。
+    let button = e.button, pressed = e.buttons;
+    if (current.rightClick) {
+      if (next !== 'move' && (button === 0 || button === 2)) {
+        // 左右键共享一个远程右键，只发送第一次按下和最后一次松开。
+        if (buttons.has(button === 0 ? 2 : 0)) return;
+        button = 2;
+      }
+      if (pressed & 1) pressed = (pressed & ~1) | 2;
+    }
+    send({ type: 'pointer', action: next, button, buttons: pressed, ...p });
   });
 }
 video.onpointercancel = video.onblur = releaseInput;

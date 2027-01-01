@@ -249,6 +249,11 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         return 0;
     case WM_RBUTTONDOWN:
         if (hwnd == game) std::puts((w & MK_SHIFT) ? "right-shift" : "right");
+        // 跟随测试在游戏进程中确认真实的右键按下和抬起，避免只检查浏览器开关状态。
+        if (hwnd == renderer && clientNumber && (w & MK_RBUTTON)) std::printf("right-down %d\n", clientNumber);
+        return 0;
+    case WM_RBUTTONUP:
+        if (hwnd == renderer && clientNumber && !(w & MK_RBUTTON)) std::printf("right-up %d\n", clientNumber);
         return 0;
     case WM_KEYDOWN:
     case WM_KEYUP:
