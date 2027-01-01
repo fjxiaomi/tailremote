@@ -6,6 +6,7 @@ import http.client
 import json
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import ssl
 import subprocess
@@ -60,9 +61,14 @@ def hold_game_key(stack, link, pin, code, event):
     event('render-down')
 
 
-def launch_test(build, exe, live=False, stalled=False):
+def launch_test(build, exe, live=False, stalled=False, follow=False):
     with contextlib.ExitStack() as stack:
-        fixture = subprocess.Popen([build / 'app-share-fixture.exe', '--workbench'], stdout=subprocess.PIPE,
+        app = build / 'app-share-fixture.exe'
+        if follow:
+            # 在临时目录内复现工作台进程名，窗口仍通过夹具 PID 和测试标题精确匹配。
+            folder = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
+            app = shutil.copyfile(app, folder / 'jz-desktop.exe')
+        fixture = subprocess.Popen([app, '--workbench'], stdout=subprocess.PIPE,
                                    creationflags=subprocess.CREATE_NO_WINDOW)
         stack.callback(stop, fixture)
         event = lines(fixture)
@@ -117,7 +123,7 @@ def launch_test(build, exe, live=False, stalled=False):
             assert send(WINDOWS, 0x014E, row) == row
             user.SendMessageW(dialog, 0x0111, WINDOWS | (1 << 16), control(WINDOWS))
 
-        def confirm_game(answer):
+        def confirm_game(answer, expected='同时共享托管游戏？'):
             # 模态对话框会阻塞同步发送。异步触发添加后只操作本次面板拥有的确认框。
             assert user.PostMessageW(dialog, 0x0111, ADD, control(ADD))
             def question():
@@ -128,7 +134,7 @@ def launch_test(build, exe, live=False, stalled=False):
                     return None
                 user.GetWindowThreadProcessId(popup, c.byref(pid))
                 user.GetWindowTextW(popup, title, len(title))
-                if pid.value == host.pid and title.value == '同时共享托管游戏？' and user.IsWindowVisible(popup):
+                if pid.value == host.pid and title.value == expected and user.IsWindowVisible(popup):
                     return popup
             popup = wait_for(question, 5)
             assert user.GetDlgItem(popup, answer)
@@ -187,11 +193,19 @@ def launch_test(build, exe, live=False, stalled=False):
             if i == 0:
                 confirm_game(2)  # 取消不会修改共享列表。
                 assert send(SHARES, 0x018B) == 0
-            confirm_game(7 if i == 0 else 6)  # 编辑器拒绝，游戏窗口确认。
+            if follow and i == 1:
+                # 即使工作台尚无可见客户端，也要显式询问未来的共享范围。
+                user.ShowWindow(layer, 0)
+                confirm_game(2, '跟随工作台客户端？')
+                assert send(SHARES, 0x018B) == 1
+                confirm_game(6, '跟随工作台客户端？')
+            else:
+                confirm_game(7 if i == 0 else 6)  # 编辑器拒绝，游戏窗口确认。
             assert send(SHARES, 0x018B) == i + 1, read(NOTICE)
             label = c.create_unicode_buffer(600)
             assert send(SHARES, 0x0189, i, c.addressof(label)) > 0
-            assert ('[含托管游戏]' in label.value) == (i == 1)
+            expected = '[跟随客户端]' if follow else '[含托管游戏]'
+            assert (expected in label.value) == (i == 1)
         print('PASS: 托管游戏本机确认、取消、拒绝及组合共享标记')
         check_state(True, False)
         assert bounds(ADD).right < bounds(SHARES).left
@@ -267,4 +281,4 @@ def launch_test(build, exe, live=False, stalled=False):
 if __name__ == '__main__':
     folder = Path(sys.argv[1]).resolve()
     exe = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 and not sys.argv[2].startswith('--') else folder / 'TailRemote.Apps.exe'
-    launch_test(folder, exe, '--live' in sys.argv, '--stalled' in sys.argv)
+    launch_test(folder, exe, '--live' in sys.argv, '--stalled' in sys.argv, '--follow' in sys.argv)

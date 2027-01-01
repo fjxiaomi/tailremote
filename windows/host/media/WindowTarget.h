@@ -12,13 +12,21 @@ public:
     // 只有确认目标以管理员权限运行、当前进程未提升且 Windows 拒绝访问时，才提示权限不匹配。
     enum class BindError { None, Unavailable, AccessDenied, NeedsAdministrator, NoFrame };
     static std::shared_ptr<WindowTarget> bind(HWND window, BindError* error = nullptr);
-    // 面板持有窗口标记的所有权。每轮共享只能借用已确认的实例，不重新选择同名窗口或游戏。
+    // 面板持有窗口标记的所有权。工作进程借用原实例，不能按标题重选；跟随权限仅由本机授予。
     struct Identity { HWND window{}; DWORD pid{}; wchar_t marker[64]{}; };
-    struct Binding { Identity main, layer, game; };
+    struct Binding { Identity main, layer, game; bool follow = false; };
     Binding binding() const;
     static std::shared_ptr<WindowTarget> borrow(const Binding& binding);
     // 生成单独的候选授权，原窗口授权不因此扩大。仅由本机确认后交给共享服务。
     std::shared_ptr<WindowTarget> withHostedGame() const;
+    // 固定共享锁定单个游戏。跟随共享只锁定工作台，每一代客户端单独验证并持有独立标记。
+    std::shared_ptr<WindowTarget> withClientFollowing() const;
+    bool isWorkbench() const;
+    bool followsClients() const { return follow_; }
+    bool hostsGames() const { return follow_ || game_ != nullptr; }
+    // 只交换完整的不可变身份快照。输入端保留旧快照用于释放已经按下的键。
+    std::shared_ptr<WindowTarget> currentClient() const;
+    void publishClient(std::shared_ptr<WindowTarget> client);
     HWND gameLayer() const { return layer_ ? layer_->handle() : nullptr; }
     HWND gameInput() const { return game_ ? game_->handle() : nullptr; }
     DWORD gamePid() const { return game_ ? game_->pid_ : 0; }
@@ -44,6 +52,9 @@ private:
     // 只有显式组合授权才能绑定一个直接子窗口，不能从浏览器传入任意子窗口句柄。
     static std::shared_ptr<WindowTarget> pin(HWND window, HWND parent, BindError* error,
                                              const Identity* existing = nullptr);
+    bool follow_ = false; // 仅根授权使用；没有活动游戏时仍能控制原工作台。
+    bool linked_ = false; // 跟随模式下的客户端还须实时满足工作台提供的承载关系。
+    std::shared_ptr<WindowTarget> current_; // 由 layoutMutex_ 保护，不指向根授权自己。
     std::shared_ptr<WindowTarget> layer_, game_;
     mutable std::mutex layoutMutex_;
     // 无值表示尚无可用帧，空矩形表示当前画面只含工作台，非空矩形表示已合成的游戏区域。

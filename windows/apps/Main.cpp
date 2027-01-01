@@ -78,7 +78,7 @@ int serve(int argc, char** argv) {
             ip = value;
         } else if (key == "--port") {
             if (!number(value, port) || port < 1024 || port > 65535) return 1;
-        } else if (key == "--share" || key == "--share-game") {
+        } else if (key == "--share" || key == "--share-game" || key == "--share-workbench") {
             const auto pos = value.find('=');
             UINT_PTR handle = 0;
             if (pos == value.npos || !number(std::string_view(value).substr(pos+1), handle)) return 1;
@@ -89,7 +89,11 @@ int serve(int argc, char** argv) {
             auto target = tv::WindowTarget::bind(window, &error);
             if (!target) { std::fprintf(stderr, "%s\n", tv::apps::bindErrorMessage(error)); return 2; }
             // 普通共享不隐式扩大范围；明确要求组合共享时也不静默退回空白工作台。
-            if (key == "--share-game") {
+            if (key == "--share-workbench") {
+                target = target->withClientFollowing();
+                if (!target) { std::fprintf(stderr, "无法绑定工作台主窗口。\n"); return 2; }
+                std::fprintf(stderr, "授权跟随本工作台当前及之后显示的托管客户端。\n");
+            } else if (key == "--share-game") {
                 target = target->withHostedGame();
                 if (!target) { std::fprintf(stderr, "未能绑定工作台内可见的托管游戏窗口。\n"); return 2; }
                 std::fprintf(stderr, "同时共享并控制托管游戏（进程 %lu）。\n", target->gamePid());
@@ -128,7 +132,7 @@ int main(int argc, char** argv) {
     SetConsoleCtrlHandler(onClose, TRUE);
     const HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
     const int result = SUCCEEDED(hr) ? serve(argc, argv) : 2;
-    if (result == 1) std::puts("TailRemote.Apps.exe --list\nTailRemote.Apps.exe [--bind IPv4] [--port 7450] --share editor=HWND [--share-game workbench=HWND ...]");
+    if (result == 1) std::puts("TailRemote.Apps.exe --list\nTailRemote.Apps.exe [--bind IPv4] [--port 7450] --share editor=HWND [--share-game fixed=HWND | --share-workbench workbench=HWND ...]");
     if (SUCCEEDED(hr)) RoUninitialize();
     if (previous) SetConsoleOutputCP(previous);
     return result;

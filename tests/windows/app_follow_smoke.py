@@ -1,0 +1,152 @@
+"""通过真实 WebRTC 连接验证工作台客户端生命周期，只使用本次启动的私有测试窗口。"""
+import contextlib
+import ctypes
+import json
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+from app_sharing_smoke import CDPClient, find_chrome, launch_chrome, lines, stop, wait_for
+
+
+def check(build, mobile):
+    """从没有客户端开始，检查画面和点击同时切换，过程中不刷新网页或重新登录。"""
+    with contextlib.ExitStack() as stack:
+        fixture = subprocess.Popen([build / 'app-share-fixture.exe', '--follow'], stdout=subprocess.PIPE)
+        stack.callback(stop, fixture)
+        event = lines(fixture)
+        game = event('ready ').split()[2]
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        host = subprocess.Popen([build / 'TailRemote.Apps.exe', '--port', str(port),
+                                 '--share-workbench', 'desk='+game], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        stack.callback(stop, host)
+        code = secrets.token_hex(12)
+        host.stdin.write((code+'\n').encode())
+        host.stdin.close()
+        output = lines(host)
+        output(game)
+        pin = output('TLS SPKI').split()[-1].replace('-', '+').replace('_', '/') + '='
+        url = output('https://')
+        assert url == f'https://127.0.0.1:{port}/app/desk'
+        temp = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
+        chrome, endpoint = launch_chrome(find_chrome(), temp, extra_flags=['--ignore-certificate-errors-spki-list='+pin])
+        stack.callback(stop, chrome)
+        cdp = CDPClient(endpoint)
+        stack.callback(cdp.close)
+        page = cdp.call('Target.createTarget', {'url': 'about:blank'})['targetId']
+        sid = cdp.call('Target.attachToTarget', {'targetId': page, 'flatten': True})['sessionId']
+        if mobile:
+            cdp.call('Emulation.setDeviceMetricsOverride', {
+                'width':390, 'height':844, 'deviceScaleFactor':2, 'mobile':True}, sid)
+            cdp.call('Emulation.setTouchEmulationEnabled', {'enabled':True, 'maxTouchPoints':5}, sid)
+        cdp.call('Page.navigate', {'url': url}, sid)
+
+        def js(expr):
+            return cdp.evaluate(expr, sid, user_gesture=True)
+
+        wait_for(lambda: js('!!document.querySelector("#login")?.onsubmit'))
+        js(f'document.querySelector("#code").value={json.dumps(code)};document.querySelector("#join").click()')
+        def connected():
+            hidden, status, width = js('[document.querySelector("#stage").hidden,document.querySelector("#status").textContent,document.querySelector("video").videoWidth]')
+            if hidden and not status.startswith('正在'):
+                raise AssertionError(status)
+            return not hidden and width == 640
+
+        wait_for(connected, 25)
+        assert js('!!document.querySelector("#mode option[value=direct]")')
+        js('window.followStream=document.querySelector("video").srcObject')
+
+        def frame(index):
+            # 蓝色代表纯工作台，红色和绿色分别是两个独立的 SDL 测试窗口。此断言也检查流未被替换。
+            def probe():
+                value = js("""(() => {
+                    const v=document.querySelector('video'), p=document.querySelector('#presentation');
+                    if (v.srcObject!==window.followStream || document.querySelector('#stage').hidden) return -1;
+                    const ctx=document.createElement('canvas').getContext('2d');
+                    ctx.drawImage(p.hidden?v:p,0,0,32,18);
+                    const [r,g,b]=ctx.getImageData(16,9,1,1).data;
+                    return r>g+80 && r>b+80 ? 1 : g>r+80 && g>b+80 ? 2 : b>r+80 && b>g+80 ? 0 : 3;
+                })()""")
+                assert value != -1, '工作台原有连接断开'
+                return value == index
+            wait_for(probe, 9)
+
+        def click(x, y):
+            left, top, scale = js("""(() => {
+                const r=document.querySelector('video').getBoundingClientRect(), s=Math.min(r.width/640,r.height/360);
+                return [r.left+r.width/2-320*s,r.top+r.height/2-180*s,s];
+            })()""")
+            point = {'x':left+x*scale, 'y':top+y*scale}
+            if mobile:
+                cdp.call('Input.dispatchTouchEvent', {'type':'touchStart','touchPoints':[point]}, sid)
+                time.sleep(.08)
+                cdp.call('Input.dispatchTouchEvent', {'type':'touchEnd','touchPoints':[]}, sid)
+            else:
+                for kind, buttons in [('mousePressed',1), ('mouseReleased',0)]:
+                    cdp.call('Input.dispatchMouseEvent', {**point,'button':'left','type':kind,
+                                                        'buttons':buttons,'clickCount':1}, sid)
+                    time.sleep(.07)
+
+        def sidebar(y, index):
+            click(60, y)
+            event('click ')
+            if index:
+                canvas = int(event(f'active {index} ').split()[-1])
+            else:
+                event('empty')
+                canvas = None
+            return canvas
+
+        def canvas_click(index):
+            frame(index)
+            click(320, 180)
+            response = event(f'client-click {index} ').split()
+            assert abs(int(response[2])-180)<=2 and abs(int(response[3])-110)<=2, response
+
+        frame(0)
+        first = sidebar(35, 1)
+        canvas_click(1)
+        # 按住旧客户端的按键再换窗，释放必须送给原目标，不能传给新目标。
+        js("document.querySelector('video').dispatchEvent(new KeyboardEvent('keydown',{code:'KeyD',key:'d'}))")
+        event('render-down')
+        second = sidebar(100, 2)
+        event('render-up')
+        js("document.querySelector('video').dispatchEvent(new KeyboardEvent('keyup',{code:'KeyD',key:'d'}))")
+        canvas_click(2)
+        assert sidebar(35, 1) == first
+        canvas_click(1)
+        print('PASS: 空工作台启动 A、启动 B、切回 A，画面、按键和点击均跟随', flush=True)
+        sidebar(180, 0)
+        wait_for(lambda: not ctypes.windll.user32.IsWindow(first))
+        frame(0)
+        assert sidebar(100, 2) == second
+        canvas_click(2)
+        sidebar(250, 0)
+        frame(0)
+        # 即使窗口和进程拓扑都匹配，其他工作台的显示标记也不能获得画面和控制权。
+        sidebar(320, 2)
+        time.sleep(.7)
+        frame(0)
+        click(320, 180)
+        event('click ')
+        assert sidebar(100, 2) == second
+        canvas_click(2)
+        sidebar(180, 0)
+        wait_for(lambda: not ctypes.windll.user32.IsWindow(second))
+        frame(0)
+        sidebar(35, 1)
+        canvas_click(1)
+        print('PASS: 关闭、隐藏、拒绝错误归属、关闭最后一个客户端再新建，原连接保持', flush=True)
+        js('document.querySelector("#quit").click()')
+        with contextlib.suppress(Exception):
+            cdp.call('Browser.close', timeout=2)
+
+
+if __name__ == '__main__':
+    check(Path(sys.argv[1]), '--mobile' in sys.argv)

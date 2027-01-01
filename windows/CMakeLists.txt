@@ -250,6 +250,7 @@ if(TAILREMOTE_BUILD_TESTS)
   add_dependencies(test_app_input app-share-fixture)
   add_test(NAME test_app_input COMMAND test_app_input $<TARGET_FILE:app-share-fixture>)
   add_test(NAME test_app_workbench COMMAND test_app_input $<TARGET_FILE:app-share-fixture> --workbench)
+  add_test(NAME test_app_follow COMMAND test_app_input $<TARGET_FILE:app-share-fixture> --follow)
 
   add_executable(test_media_clock ../tests/media/media_clock_contract.c)
   target_include_directories(test_media_clock PRIVATE ../shared)
@@ -308,6 +309,9 @@ if(TAILREMOTE_BUILD_TESTS)
   add_test(NAME test_app_launcher COMMAND ${Python3_EXECUTABLE} -B -X utf8
     "${CMAKE_CURRENT_SOURCE_DIR}/../tests/windows/app_launcher_smoke.py"
     $<TARGET_FILE_DIR:TailRemote.Apps>)
+  add_test(NAME test_app_follow_launcher COMMAND ${Python3_EXECUTABLE} -B -X utf8
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tests/windows/app_launcher_smoke.py"
+    $<TARGET_FILE_DIR:TailRemote.Apps> --follow)
   add_executable(app-stop-fixture tests/app_stop_fixture.cpp ${app_host_sources})
   target_link_libraries(app-stop-fixture PRIVATE ${app_host_libs})
   add_dependencies(app-stop-fixture app-share-fixture)
@@ -315,7 +319,7 @@ if(TAILREMOTE_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/../tests/windows/app_launcher_smoke.py"
     $<TARGET_FILE_DIR:app-stop-fixture> $<TARGET_FILE:app-stop-fixture> --stalled)
   # 集成测试使用同一用户的本地 TLS 身份，首次启动时不要并发生成密钥。
-  set_tests_properties(test_app_auth test_app_launcher test_app_stop_timeout PROPERTIES TIMEOUT 60 RESOURCE_LOCK apps_identity)
+  set_tests_properties(test_app_auth test_app_launcher test_app_follow_launcher test_app_stop_timeout PROPERTIES TIMEOUT 60 RESOURCE_LOCK apps_identity)
   if(MSVC)
     add_test(NAME test_app_binary COMMAND ${Python3_EXECUTABLE}
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_app_binary.py" "${CMAKE_LINKER}" $<TARGET_FILE:TailRemote.Apps>)

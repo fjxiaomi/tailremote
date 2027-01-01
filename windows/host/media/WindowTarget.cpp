@@ -84,7 +84,7 @@ WindowTarget::Binding WindowTarget::binding() const {
         }
         return result;
     };
-    return {identity(this), identity(layer_.get()), identity(game_.get())};
+    return {identity(this), identity(layer_.get()), identity(game_.get()), follow_};
 }
 
 WindowTarget::~WindowTarget() {
@@ -125,7 +125,7 @@ bool WindowTarget::embeddedSurface(HWND host, HWND surface) const {
 }
 
 bool WindowTarget::hasEmbeddedSurface() const {
-    if (game_) return true;
+    if (hostsGames()) return true;
     struct Search { const WindowTarget* target; bool found; } search{this, false};
     if (valid()) EnumChildWindows(window_, [](HWND child, LPARAM data) -> BOOL {
         auto& s = *reinterpret_cast<Search*>(data);

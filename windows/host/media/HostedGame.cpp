@@ -43,6 +43,12 @@ bool classIs(HWND hwnd, const wchar_t* expected) {
     return GetClassNameW(hwnd, name, ARRAYSIZE(name)) && _wcsicmp(name, expected) == 0;
 }
 
+// 九州独立承载器在显示时声明这三个属性。属性只用于缩小范围，不能代替进程和窗口身份校验。
+bool linked(HWND root, HWND host, HWND canvas) {
+    return GetPropW(host, L"Jz.Host") == root && GetPropW(host, L"Jz.Game") == canvas &&
+           GetPropW(host, L"Jz.Display") != nullptr;
+}
+
 // 辅助窗口必须完全落在工作台内，且游戏独占它的可见区域。脱离、替换或隐藏时不再合成。
 bool placement(HWND host, HWND canvas, const RECT& root, RECT& area) {
     if (!IsWindowVisible(host) || IsIconic(host) || !IsWindowVisible(canvas) || GetParent(canvas) != host) return false;
@@ -60,7 +66,8 @@ bool placement(HWND host, HWND canvas, const RECT& root, RECT& area) {
 }
 
 bool WindowTarget::gameFrame(RECT& workbench, RECT& layer) const {
-    return game_ && frame(workbench) && placement(gameLayer(), gameInput(), workbench, layer);
+    return game_ && frame(workbench) && (!linked_ || linked(window_, gameLayer(), gameInput())) &&
+           placement(gameLayer(), gameInput(), workbench, layer);
 }
 
 void WindowTarget::publishGameArea(std::optional<RECT> relative) {
@@ -71,7 +78,11 @@ void WindowTarget::publishGameArea(std::optional<RECT> relative) {
 bool WindowTarget::inputGameArea(RECT& screen) const {
     RECT root{};
     if (!game_ || !frame(root)) return false;
-    if (!placement(gameLayer(), gameInput(), root, screen)) screen = {};
+    if (linked_ && !linked(window_, gameLayer(), gameInput())) return false;
+    if (!placement(gameLayer(), gameInput(), root, screen)) {
+        if (linked_) return false;
+        screen = {};
+    }
     RECT relative = screen;
     if (!IsRectEmpty(&relative)) OffsetRect(&relative, -root.left, -root.top);
     // 窗口在两个采集周期之间移动或隐藏时，不能把原本指向游戏的点击穿透到工作台。
@@ -81,7 +92,13 @@ bool WindowTarget::inputGameArea(RECT& screen) const {
 
 std::shared_ptr<WindowTarget> WindowTarget::borrow(const Binding& source) {
     auto root = pin(source.main.window, nullptr, nullptr, &source.main);
-    if (!root || (!source.layer.window && !source.game.window)) return root;
+    if (!root) return {};
+    if (source.follow) {
+        if (source.layer.window || source.game.window || !root->usesWinit()) return {};
+        root->follow_ = true;
+        return root;
+    }
+    if (!source.layer.window && !source.game.window) return root;
     // 启动工作进程时复查整组窗口；切换游戏或改变父子关系后，不能把授权移给新目标。
     if (!classIs(source.layer.window, L"Static") || !classIs(source.game.window, L"SDL_app") ||
         !relatedProcesses(root->pid_, source.layer.pid, source.game.pid)) return {};
@@ -95,17 +112,19 @@ std::shared_ptr<WindowTarget> WindowTarget::borrow(const Binding& source) {
 std::shared_ptr<WindowTarget> WindowTarget::withHostedGame() const {
     struct Search {
         DWORD root;
+        HWND owner;
         RECT frame;
         HWND host{}, canvas{};
         DWORD hostPid{}, gamePid{};
-    } search{pid_};
+    } search{pid_, follow_ ? window_ : nullptr};
     if (parent_ || layer_ || !frame(search.frame)) return {};
-    // 按当前 Z 序选择最上方的受支持游戏。后续只复用该实例，不追随新出现的窗口。
+    // 固定模式保留原有选择逻辑；动态模式只接受工作台明确标为正在显示的客户端。
     EnumWindows([](HWND top, LPARAM data) -> BOOL {
         auto& result = *reinterpret_cast<Search*>(data);
         if (!IsWindowVisible(top) || !classIs(top, L"Static") || !(GetWindowLongPtrW(top, GWL_STYLE) & WS_POPUP) ||
             !(GetWindowLongPtrW(top, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
         HWND child = FindWindowExW(top, nullptr, L"SDL_app", nullptr);
+        if (result.owner && !linked(result.owner, top, child)) return TRUE;
         RECT area{};
         if (!child || !IsWindowEnabled(child) || !placement(top, child, result.frame, area)) return TRUE;
         DWORD helper = 0, game = 0;
@@ -121,11 +140,46 @@ std::shared_ptr<WindowTarget> WindowTarget::withHostedGame() const {
     if (!search.host || !valid()) return {};
     auto result = bind(window_);
     if (!result || result->pid_ != pid_) return {};
+    result->linked_ = follow_;
     result->layer_ = bind(search.host);
     result->game_ = pin(search.canvas, search.host, nullptr);
     RECT frameNow{}, gameNow{};
     if (!result->layer_ || !result->game_ || result->layer_->pid_ != search.hostPid ||
         result->game_->pid_ != search.gamePid || !valid() || !result->gameFrame(frameNow, gameNow)) return {};
     return result;
+}
+
+// 没有启动游戏时也能从面板添加九州工作台。进程名仅决定是否显示授权问题。
+bool WindowTarget::isWorkbench() const {
+    if (!usesWinit()) return false;
+    std::wstring path(32768, L'\0');
+    DWORD size = DWORD(path.size());
+    // 原窗口句柄只持有进程同步权限。仅在本机识别工作台时临时查询映像名。
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid_);
+    if (!process) return false;
+    const bool queried = QueryFullProcessImageNameW(process, 0, path.data(), &size) != FALSE;
+    CloseHandle(process);
+    if (!queried || !valid()) return false;
+    const auto base = wcsrchr(path.c_str(), L'\\');
+    return base && _wcsicmp(base + 1, L"jz-desktop.exe") == 0;
+}
+
+std::shared_ptr<WindowTarget> WindowTarget::withClientFollowing() const {
+    if (parent_ || hostsGames() || !usesWinit()) return {};
+    auto result = bind(window_);
+    if (!result || result->pid_ != pid_ || !valid()) return {};
+    result->follow_ = true;
+    return result;
+}
+
+std::shared_ptr<WindowTarget> WindowTarget::currentClient() const {
+    std::lock_guard lock(layoutMutex_);
+    return current_;
+}
+
+void WindowTarget::publishClient(std::shared_ptr<WindowTarget> client) {
+    if (!follow_ || (client && (!client->linked_ || client->handle() != window_ || client->pid_ != pid_))) return;
+    std::lock_guard lock(layoutMutex_);
+    current_.swap(client);
 }
 }

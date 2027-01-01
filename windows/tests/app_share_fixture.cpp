@@ -16,6 +16,12 @@ int x = 40;
 bool moving = false;
 // 工作台主界面按最后一次有效移动定位，离开后清空悬停状态，但仍会过滤重复坐标。
 bool workbench = false, pointerKnown = false, pressed = false;
+// 跟随模式使用独立的两个承载进程和两个游戏进程。初始为空，只有浏览器点侧栏才创建。
+bool follow = false;
+HANDLE clientJob{};
+HWND layers[2]{}, games[2]{};
+int activeClient = -1, clientNumber = 0;
+void clientAction(LPARAM point);
 LPARAM pointerPosition = -1;
 bool sidebarActive = false;
 // 旧 SDL 在后台按住期间可能产生指针离开导致的额外位移。按下坐标和抬起坐标都正确
@@ -40,6 +46,7 @@ void flushWorkbench() {
                 sidebarActive = !sidebarActive;
                 InvalidateRect(game, nullptr, FALSE);
                 std::printf("click %d %d\n", int(LOWORD(location)), int(HIWORD(location)));
+                if (follow && LOWORD(location) < 105) clientAction(location);
             } else std::puts("missed-click");
             pressed = false;
         }
@@ -110,6 +117,40 @@ HWND startPart(HANDLE job, HWND parent, const wchar_t* role, const wchar_t* cls)
     return result;
 }
 
+// 复现工作台的显示标记，所有窗口都只来自本测试的作业。通过旧槽位重新打开时必须使用新进程。
+void clientAction(LPARAM point) {
+    const int y = HIWORD(point);
+    if (activeClient >= 0) {
+        const int index = activeClient;
+        RemovePropW(layers[index], L"Jz.Display");
+        ShowWindowAsync(layers[index], SW_HIDE);
+        if (y >= 140 && y < 220) {
+            PostMessageW(games[index], WM_CLOSE, 0, 0);
+            PostMessageW(layers[index], WM_CLOSE, 0, 0);
+            layers[index] = games[index] = nullptr;
+        }
+        activeClient = -1;
+    }
+    if (y >= 140 && y < 280) { std::puts("empty"); return; }
+    const int index = y < 70 ? 0 : 1;
+    HWND& layer = layers[index];
+    HWND& canvas = games[index];
+    if (!layer) {
+        layer = startPart(clientJob, nullptr, L"--layer", L"Static");
+        if (!layer || !(canvas = startPart(clientJob, layer, L"--canvas", L"SDL_app"))) {
+            std::puts("launch-failed"); return;
+        }
+        PostMessageW(canvas, WM_APP + 8, index + 1, 0);
+        SetPropW(layer, L"Jz.Game", canvas);
+    }
+    // 最后一行模拟来自另一工作台的错误归属，尚有其他条件匹配也不能被共享。
+    SetPropW(layer, L"Jz.Host", y >= 280 ? editor : game);
+    SetPropW(layer, L"Jz.Display", HANDLE(1));
+    ShowWindowAsync(layer, SW_SHOWNOACTIVATE);
+    activeClient = index;
+    std::printf("active %d %llu %llu\n", index + 1, UINT_PTR(layer), UINT_PTR(canvas));
+}
+
 LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
     case WM_APP + 1:
@@ -171,6 +212,12 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
             std::puts(pressed ? "pressed-left" : "missed-press");
         }
         return 0;
+    case WM_APP + 8:
+        if (hwnd == surface && hwnd == renderer) {
+            clientNumber = int(w);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
     case WM_APP + 7:
         // 仅在专门的列表测试中启用离开模拟，其他测试仍检查普通按键时序。
         if (hwnd == surface && hwnd == renderer) trackListLeave = w != 0;
@@ -180,6 +227,7 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
             if (trackListLeave) KillTimer(hwnd, 3);
             if (listDragged || listStart != l) std::puts("render-scroll");
             else if (trackListLeave && (!listAnchored || listPosition != l)) std::puts("render-missed-anchor");
+            else if (clientNumber) std::printf("client-click %d %d %d\n", clientNumber, int(LOWORD(l)), int(HIWORD(l)));
             else std::printf("render-click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
             listStart = -1;
         }
@@ -230,7 +278,9 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         RECT rect{};
         GetClientRect(hwnd, &rect);
         // 只有独立进程中的渲染层周期变色，父窗口不会主动刷新。
-        HBRUSH fill = CreateSolidBrush(hwnd == surface ? (moving ? RGB(212, 25, 48) : RGB(25, 45, 216)) :
+        HBRUSH fill = CreateSolidBrush(hwnd == surface && clientNumber ?
+                                     (clientNumber == 1 ? RGB(225, 28, 30) : RGB(18, 204, 45)) :
+                                     hwnd == surface ? (moving ? RGB(212, 25, 48) : RGB(25, 45, 216)) :
                                      hwnd == game ? RGB(18, 60, 204) : RGB(10, 175, 80));
         FillRect(dc, &rect, fill);
         DeleteObject(fill);
@@ -304,7 +354,8 @@ int main(int argc, char** argv) {
             WS_POPUP | WS_CLIPCHILDREN, 40, 50, 640, 360, nullptr, nullptr, cls.hInstance, nullptr);
     };
     editor = make(L"TailRemote · Editor");
-    workbench = argc == 2 && std::strcmp(argv[1], "--workbench") == 0;
+    follow = argc == 2 && std::strcmp(argv[1], "--follow") == 0;
+    workbench = follow || (argc == 2 && std::strcmp(argv[1], "--workbench") == 0);
     if (workbench) {
         cls.style = CS_HREDRAW | CS_VREDRAW;
         cls.lpszClassName = L"Winit Thread Event Target";
@@ -327,8 +378,11 @@ int main(int argc, char** argv) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return 7;
-        layer = startPart(job, nullptr, L"--layer", L"Static");
-        if (!layer || !(child = startPart(job, layer, L"--canvas", L"SDL_app"))) return 8;
+        if (follow) clientJob = job;
+        else {
+            layer = startPart(job, nullptr, L"--layer", L"Static");
+            if (!layer || !(child = startPart(job, layer, L"--canvas", L"SDL_app"))) return 8;
+        }
     }
     std::printf("ready %llu %llu\n", reinterpret_cast<UINT_PTR>(editor), reinterpret_cast<UINT_PTR>(game));
     if (layer) std::printf("hosted %llu %llu\n", UINT_PTR(layer), UINT_PTR(child));

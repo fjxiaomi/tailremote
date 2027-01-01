@@ -39,9 +39,10 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(embedded.shouldReopen(1600, false, false, false));
     CHECK(!embedded.shouldReopen(3100, true, false, false));
     CHECK(argc == 2 || argc == 3);
+    const bool follow = argc == 3 && !wcscmp(argv[2], L"--follow");
     const bool hosted = argc == 3 && !wcscmp(argv[2], L"--workbench");
     const bool iced = argc == 3 && !wcscmp(argv[2], L"--iced");
-    const bool sdl = argc == 3 && !hosted && !iced;
+    const bool sdl = argc == 3 && !hosted && !iced && !follow;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SECURITY_ATTRIBUTES attrs{sizeof(attrs), nullptr, TRUE};
     HANDLE readPipe, writePipe;
@@ -53,6 +54,7 @@ int wmain(int argc, wchar_t** argv) {
     si.hStdOutput = si.hStdError = writePipe;
     std::wstring command = L"\"" + std::wstring(argv[1]) + L"\"";
     if (hosted) command += L" --workbench";
+    if (follow) command += L" --follow";
     if (sdl) command += L" -B \"" + std::wstring(argv[2]) + L"\"";
     CHECK(CreateProcessW(argv[1], command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &process));
     CloseHandle(writePipe);
@@ -169,6 +171,87 @@ int wmain(int argc, wchar_t** argv) {
         Control::packet(session, {2,0,0,0,128,0,128,sequence,0,0,0});
         Control::packet(session, {3,0,0,0,128,0,128,uint8_t(sequence+1),0,0,0});
     };
+    if (follow) {
+        // 模拟面板授权、工作进程借用及采集线程发布的首帧；整个测试始终只有一个控制会话。
+        auto grant = b.target->withClientFollowing();
+        CHECK(grant && grant->followsClients() && !a.target->withClientFollowing());
+        auto root = WindowTarget::borrow(grant->binding());
+        CHECK(root && root->followsClients() && !root->withHostedGame());
+        Display desk = b;
+        desk.target = root;
+        Session session(rtc, desk, 30, 4000000);
+        Control::firstFrame(session);
+        uint8_t seq = 0;
+        auto sidebar = [&](int y) {
+            const auto x = MulDiv(60, 65535, 639), pos = MulDiv(y, 65535, 359);
+            for (uint8_t op : {2, 3}) Control::packet(session, {op,0,0,uint8_t(x),uint8_t(x>>8),
+                uint8_t(pos),uint8_t(pos>>8),++seq,0,0,0});
+            return line() == "click 60 " + std::to_string(y);
+        };
+        auto activate = [&](int number) -> std::shared_ptr<WindowTarget> {
+            UINT_PTR layer{}, child{};
+            int actual{};
+            if (std::sscanf(line().c_str(), "active %d %llu %llu", &actual, &layer, &child) != 3 || actual != number) return {};
+            for (int i = 0; i < 80; ++i) {
+                auto next = root->withHostedGame();
+                if (next && next->gameLayer() == HWND(layer) && next->gameInput() == HWND(child)) {
+                    root->publishClient(next);
+                    return next;
+                }
+                Sleep(10);
+            }
+            return {};
+        };
+        auto tap = [&] { click(session, uint8_t(seq+1)); seq += 2; };
+        const RECT layout{140,70,500,290};
+        CHECK(sidebar(35));
+        auto first = activate(1);
+        CHECK(first && !b.target->contains(first->gameInput()));
+        tap(); // 尚未出首帧，既不能命中新游戏也不能穿透到工作台。
+        first->publishGameArea(layout);
+        tap();
+        CHECK(line() == "client-click 1 180 110");
+        Control::packet(session, {5,0,0,4,'K','e','y','D'});
+        CHECK(line() == "render-down");
+        CHECK(sidebar(100));
+        auto second = activate(2);
+        CHECK(second && first->gameInput() != second->gameInput());
+        CHECK(line() == "render-up");
+        Control::packet(session, {6,0,0,4,'K','e','y','D'});
+        second->publishGameArea(layout);
+        tap();
+        CHECK(line() == "client-click 2 180 110");
+        CHECK(sidebar(35));
+        auto again = activate(1);
+        CHECK(again && again->gameInput() == first->gameInput());
+        again->publishGameArea(layout);
+        tap();
+        CHECK(line() == "client-click 1 180 110");
+        CHECK(sidebar(180) && line() == "empty");
+        for (int i = 0; i < 100 && again->valid(); ++i) Sleep(10);
+        CHECK(!again->valid() && root->valid() && grant->valid() && !root->withHostedGame());
+        root->publishClient(nullptr);
+        CHECK(sidebar(320) && line().starts_with("active 2 "));
+        CHECK(!root->withHostedGame());
+        CHECK(sidebar(100));
+        auto last = activate(2);
+        CHECK(last && last->gameInput() == second->gameInput());
+        last->publishGameArea(layout);
+        tap();
+        CHECK(line() == "client-click 2 180 110");
+        CHECK(sidebar(180) && line() == "empty");
+        root->publishClient(nullptr);
+        CHECK(sidebar(35));
+        auto fresh = activate(1);
+        CHECK(fresh && !first->valid() && root->valid());
+        fresh->publishGameArea(layout);
+        tap();
+        CHECK(line() == "client-click 1 180 110");
+        CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0) && PostMessageW(b.window, WM_CLOSE, 0, 0));
+        CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
+        CHECK(!root->valid() && !grant->valid());
+        return 0;
+    }
     if (hosted) {
         UINT_PTR layer{}, canvas{};
         CHECK(std::sscanf(line().c_str(), "hosted %llu %llu", &layer, &canvas) == 2);

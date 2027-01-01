@@ -385,7 +385,7 @@ std::unique_ptr<Desktop> Desktop::create(const Display& display, std::string* er
                                          int targetWidth, int targetHeight, bool hdrOutput) {
     std::unique_ptr<Desktop> d(new Desktop());
     if (!d->init(display, err, targetWidth, targetHeight, hdrOutput)) return nullptr;
-    if (display.target && display.target->gameLayer()) {
+    if (display.target && display.target->hostsGames()) {
         d->hosted_ = HostedCapture::create(display, d->device_.Get(), err);
         if (!d->hosted_) return nullptr;
     }
@@ -462,7 +462,9 @@ bool Desktop::refreshWindowCapture(const Display& source) {
     auto next = GraphicsCapture::create(monitor_, device_.Get(), source.window, false, false,
                                         nullptr, nullptr, hdr_, true);
     if (!next || !source.target->valid()) return false;
-    if (hosted_) {
+    if (hosted_ && source.target->followsClients()) {
+        hosted_->refreshFollowing(device_.Get());
+    } else if (hosted_) {
         auto replacement = HostedCapture::create(source, device_.Get(), nullptr);
         if (!replacement) return false;
         hosted_ = std::move(replacement);

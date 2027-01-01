@@ -11,10 +11,17 @@ public:
     CaptureResult read(GraphicsCapture& main, ID3D11DeviceContext* context, unsigned timeout,
                        SIZE& mainSize, uint64_t& timestamp, std::string* err);
     // 完成颜色转换后再允许输入命中本帧，尺寸不匹配或转换失败时不更新。
-    void publishLayout() { target_->publishGameArea(previous_); }
+    void publishLayout();
+    // 原地刷新同一客户端的帧池，避免把浏览器手动刷新当作切换客户端。
+    void refreshFollowing(ID3D11Device* device);
     ID3D11Texture2D* texture() const { return composite_.Get(); }
 private:
-    std::shared_ptr<WindowTarget> target_;
+    // 仅采集线程可以替换游戏帧池；主窗口及 WebRTC 会话不随客户端生命周期重建。
+    void updateClient(ID3D11DeviceContext* context);
+    void dropClient(ULONGLONG retryDelay);
+    std::shared_ptr<WindowTarget> target_, client_;
+    HMONITOR monitor_{};
+    ULONGLONG nextSearch_ = 0; // 无游戏时限制窗口枚举频率，打开客户端后自动恢复。
     std::unique_ptr<GraphicsCapture> layer_;
     // 必须保留未叠加游戏的原始工作台纹理，以便移动或隐藏时恢复旧区域。
     ComPtr<ID3D11Texture2D> background_, game_, composite_;

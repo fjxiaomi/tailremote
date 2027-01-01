@@ -3,13 +3,23 @@
 
 namespace tv {
 WindowInput::WindowInput(std::shared_ptr<WindowTarget> target)
-    : target_(std::move(target)), winit_(target_->usesWinit()) {
-    if (target_->gameInput()) holdWorker_ = std::jthread([this](std::stop_token stop) { waitForHold(stop); });
+    : owner_(std::move(target)), target_(owner_), winit_(owner_->usesWinit()) {
+    if (owner_->hostsGames()) holdWorker_ = std::jthread([this](std::stop_token stop) { waitForHold(stop); });
 }
 
 // 长按不能依赖后续移动包，也不能在 WebRTC 收包线程中休眠。取消、换手势或退出均可唤醒等待。
 void WindowInput::waitForHold(std::stop_token stop) {
     std::unique_lock lock(gestureMutex_);
+    // 切换工作台客户端时，即使浏览器再也不发包，也要及时释放旧游戏中的拖动和按键。
+    if (owner_->followsClients()) {
+        while (!stop.stop_requested()) {
+            syncClient();
+            if (gamePress_ && gameMode_ == GameMode::Tap &&
+                std::chrono::steady_clock::now() >= gamePress_->deadline) commitGamePress(false);
+            gestureChanged_.wait_for(lock, stop, std::chrono::milliseconds(40), [] { return false; });
+        }
+        return;
+    }
     // 列表模式只按位移判定拖动。用户停在某一行思考时，不能因计时到期而按住滚动条。
     while (gestureChanged_.wait(lock, stop, [this] { return gamePress_ && gameMode_ == GameMode::Tap; })) {
         const auto deadline = gamePress_->deadline;
@@ -21,8 +31,49 @@ void WindowInput::waitForHold(std::stop_token stop) {
     }
 }
 
+// 仅在持有 gestureMutex_ 时切换。原目标的标记、父子关系或 PID 失效时只清理本地状态，
+// 不能把迟到的抬起、重复键或未完成的点击投给处在相同屏幕位置的另一个客户端。
+void WindowInput::syncClient() {
+    if (!owner_->followsClients()) return;
+    auto next = owner_->currentClient();
+    if (!next) next = owner_;
+    if (next == target_) return;
+    cancelGamePress();
+    const HWND old = target_->gameInput();
+    if (old) {
+        if (drag_ == old) {
+            auto release = [&](WORD mask, UINT message, WORD extra = 0) {
+                if (!(buttons_ & mask)) return;
+                buttons_ &= ~mask;
+                post(old, message, MAKEWPARAM(buttons_, extra), lastGamePoint_);
+            };
+            release(MK_LBUTTON, WM_LBUTTONUP);
+            release(MK_MBUTTON, WM_MBUTTONUP);
+            release(MK_RBUTTON, WM_RBUTTONUP);
+            release(MK_XBUTTON1, WM_XBUTTONUP, XBUTTON1);
+            release(MK_XBUTTON2, WM_XBUTTONUP, XBUTTON2);
+            drag_ = nullptr;
+        }
+        for (UINT slot = 0; slot < held_.size(); ++slot) {
+            if (held_[slot] != old) continue;
+            KEYBDINPUT key{};
+            if (slot >= 256) key.wVk = WORD(slot - 256);
+            else key.wScan = WORD(slot & 0x7f);
+            key.dwFlags = KEYEVENTF_KEYUP | (slot < 256 && (slot & 0x80) ? KEYEVENTF_EXTENDEDKEY : 0);
+            keyboard(key);
+            ignoreRepeat_[slot] = true;
+        }
+        if (focused_ == old) {
+            focused_ = nullptr;
+            needClick_ = true;
+        }
+    }
+    lastClick_ = {};
+    target_ = std::move(next);
+}
+
 void WindowInput::setGameMode(GameMode mode) {
-    if (!target_->gameInput()) return;
+    if (!owner_->hostsGames()) return;
     std::lock_guard lock(gestureMutex_);
     cancelGamePress();
     gameMode_ = mode;
@@ -56,6 +107,8 @@ bool WindowInput::commitGamePress(bool tap) {
     }
     const bool released = tap && PostMessageW(game, WM_LBUTTONUP, press.modifiers, position);
     focused_ = game;
+    needClick_ = false;
+    lastGamePoint_ = position;
     if (!released) {
         buttons_ |= MK_LBUTTON;
         drag_ = game;
@@ -91,6 +144,7 @@ bool WindowInput::handlePendingGamePress(DWORD flags, POINT screen) {
 void WindowInput::receive(void* context, UINT count, const INPUT* events) {
     auto& self = *static_cast<WindowInput*>(context);
     std::lock_guard lock(self.gestureMutex_);
+    self.syncClient();
     for (UINT i = 0; i < count; ++i) {
         if (events[i].type == INPUT_MOUSE) self.mouse(events[i].mi);
         if (events[i].type == INPUT_KEYBOARD) self.keyboard(events[i].ki);
@@ -143,6 +197,7 @@ HWND WindowInput::hit(POINT screen) const {
 
 HWND WindowInput::keyboardTarget() const {
     // 子控件销毁后不把原本给它的按键改投其他窗口，等待下一次明确点击。
+    if (needClick_) return nullptr;
     if (focused_) return target_->contains(focused_) ? focused_ : nullptr;
     GUITHREADINFO gi{sizeof(gi)};
     const DWORD thread = GetWindowThreadProcessId(target_->handle(), nullptr);
@@ -163,6 +218,10 @@ void WindowInput::keyboard(const KEYBDINPUT& key) {
     const UINT vk = key.wVk ? key.wVk : MapVirtualKeyW(key.wScan | (extended ? 0xe000 : 0), MAPVK_VSC_TO_VK);
     if (!vk || vk > 255 || key.wScan > 127 || vk == VK_LWIN || vk == VK_RWIN || vk == VK_APPS || vk == VK_MENU) return;
     const UINT slot = key.wVk ? 256 + vk : key.wScan | (extended ? 0x80u : 0u);
+    if (ignoreRepeat_[slot]) {
+        if (up) ignoreRepeat_[slot] = false;
+        return;
+    }
     HWND& held = held_[slot];
     if (up && !held) return;
     HWND dest = held ? held : keyboardTarget();
@@ -277,7 +336,9 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
         PostMessageW(dest, WM_PAINT, 0, 0);
         if (!up) lastWorkbenchPress_ = std::chrono::steady_clock::now();
     }
+    if (dest == target_->gameInput() && msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL) lastGamePoint_ = location;
     if (mask && !up) {
+        needClick_ = false;
         buttons_ |= mask;
         focused_ = drag_ = dest;
     }

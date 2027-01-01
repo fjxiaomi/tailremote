@@ -27,6 +27,7 @@ private:
         std::chrono::steady_clock::time_point deadline;
     };
     void waitForHold(std::stop_token stop);
+    void syncClient();
     void cancelGamePress();
     bool commitGamePress(bool tap);
     bool handlePendingGamePress(DWORD flags, POINT screen);
@@ -37,13 +38,17 @@ private:
     bool interactive(HWND dest) const;
     bool post(HWND dest, UINT message, WPARAM w, LPARAM l) const;
     UINT clickMessage(HWND dest, UINT down, WORD mask, POINT point);
+    // 根授权永不换窗。工作台模式下，target_ 是当前一代的输入快照或空工作台本身。
+    const std::shared_ptr<WindowTarget> owner_;
     std::shared_ptr<WindowTarget> target_;
+    bool needClick_ = false; // 游戏切换后须重新点击，不能将上一客户端的键盘焦点带过去。
     const bool winit_; // 仅对工作台主客户区补送指针位置，不改变游戏层和标准控件的消息序列。
     // 记录上次工作台按下的投递时间，仅用于同一网络批次中连续到达的极短点击。
     std::chrono::steady_clock::time_point lastWorkbenchPress_{};
     POINT point_{}; // 以视频外框为基准的无符号 16 位比例坐标，不是系统绝对坐标。
     HWND focused_ = nullptr;
     HWND drag_ = nullptr;
+    LPARAM lastGamePoint_ = 0; // 原游戏内最后一次有效的客户区坐标，仅供切换时释放。
     WORD buttons_ = 0;
     // 系统不会把投递的按下消息自动合成为双击，只能在当前会话及同一控件内配对。
     struct Click {
@@ -55,6 +60,7 @@ private:
     // 前 256 个位置按物理扫描码（含 E0）隔离；后 256 个位置保留给没有扫描码的虚拟键。
     // 左右修饰键与两个回车键分别释放，避免另一个按键仍被按住时误清状态。
     std::array<HWND, 512> held_{};
+    std::array<bool, 512> ignoreRepeat_{}; // 换窗时主动释放的按键，在浏览器真实松手前不接受重复包。
     // 输入回调与长按计时器只在此会话内部串行。等待线程最后创建、最先停止并回收。
     GameMode gameMode_ = GameMode::Tap;
     std::optional<GamePress> gamePress_;

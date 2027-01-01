@@ -109,7 +109,7 @@ void Share::connect(Rtc& rtc, const std::string& ip, const http::Request& req, h
     display.windowReadback = mobileGame;
     if (!selectDisplay(display)) { res.status = 410; return; }
     const bool portrait = display.bounds.bottom - display.bounds.top > display.bounds.right - display.bounds.left;
-    const bool workbench = target_->gameLayer() || target_->usesWinit();
+    const bool workbench = target_->hostsGames() || target_->usesWinit();
     const int longSide = mobileGame ? (workbench ? 1920 : 960) : 0;
     const int shortSide = mobileGame ? (workbench ? 1080 : 540) : 0;
     const int maxWidth = portrait ? shortSide : longSide;
@@ -126,7 +126,7 @@ void Share::connect(Rtc& rtc, const std::string& ip, const http::Request& req, h
     auto result = MutJsonDoc::object();
     // 带独立渲染层的模拟器通常消费按下和释放，而不是编辑框的字符消息。
     result.root().set("sdp", answer).set("lease", lease_).set("gameKeys", embedded)
-                 .set("mobileGame", mobileGame).set("hostedGame", target_->gameInput() != nullptr);
+                 .set("mobileGame", mobileGame).set("hostedGame", target_->hostsGames());
     res.set_content(result.dump(), "application/json");
     diagnosticAt_ = GetTickCount64() + 3500;
     session_ = std::move(session);
@@ -193,6 +193,9 @@ bool AppServer::insert(std::unique_ptr<Share> share) {
         !target || !target->valid()) return false;
     // 组合授权中的承载窗口也不可再绑定到另一个别名，避免不同授权码同时控制同一游戏。
     for (const auto& existing : shares_) {
+        // 跟随授权的承载窗口可在运行中改变，已登记的其他别名也不能单独占用其承载器。
+        if ((target->followsClients() && GetPropW(existing->window(), L"Jz.Host") == target->handle()) ||
+            (existing->target_->followsClients() && GetPropW(target->handle(), L"Jz.Host") == existing->window())) return false;
         if (existing->window() == target->handle() || existing->gameLayer() == target->handle()) return false;
         if (target->gameLayer() && (existing->window() == target->gameLayer() || existing->gameLayer() == target->gameLayer())) return false;
     }
