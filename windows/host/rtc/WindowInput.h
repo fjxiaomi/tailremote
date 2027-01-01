@@ -15,13 +15,13 @@ public:
     explicit WindowInput(std::shared_ptr<WindowTarget> target);
     // 普通点选支持定时转长按；列表以松手确认、禁止定时按下；直控立即投递。
     enum class GameMode { Tap, List, Direct };
-    // 调用方先释放上一模式的按键。仅影响已获授权的托管游戏，不切换目标。
+    // 调用方先释放上一模式的按键。仅影响已获授权的游戏窗口，不切换目标。
     void setGameMode(GameMode mode);
     static void receive(void* context, UINT count, const INPUT* events);
     // 仅读取已投递到游戏窗口的落点，使用视频内比例坐标，不包含桌面位置或本机鼠标信息。
     std::optional<POINT> takeGamePoint();
 private:
-    // 托管 SDL 的左右键都需区分点选和拖动。尚未确认的按下不计入 buttons_，取消时不能补发点击。
+    // 游戏窗口的左右键都需区分点选和拖动。尚未确认的按下不计入 buttons_，取消时不能补发点击。
     struct GamePress {
         POINT client;
         RECT area;
@@ -30,6 +30,9 @@ private:
         std::chrono::steady_clock::time_point deadline;
     };
     void waitForHold(std::stop_token stop);
+    // 独立游戏仍按普通窗口逐层命中；只有命中根客户区才使用游戏手势。
+    HWND gestureWindow() const;
+    bool gestureArea(RECT& screen) const;
     void rememberGamePoint(POINT client);
     void syncClient();
     void cancelGamePress();
@@ -51,6 +54,8 @@ private:
     const std::shared_ptr<WindowTarget> owner_;
     std::shared_ptr<WindowTarget> target_;
     bool needClick_ = false; // 游戏切换后须重新点击，不能将上一客户端的键盘焦点带过去。
+    bool stoneAge_; // 只缓存本代窗口的输入策略，切换工作台客户端时重新识别。
+    ULONGLONG nextGameHover_ = 0; // 仅限制九州的空闲移动，换客户端后第一条移动立即生效。
     const bool winit_; // 仅对工作台主客户区补送指针位置，不改变游戏层和标准控件的消息序列。
     // 记录上次工作台按下的投递时间，仅用于同一网络批次中连续到达的极短点击。
     std::chrono::steady_clock::time_point lastWorkbenchPress_{};

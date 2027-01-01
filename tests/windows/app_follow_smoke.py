@@ -131,20 +131,22 @@ def check(build, mobile, menus=False):
                 return value == index
             wait_for(probe, 9)
 
-        def click(x, y):
+        def click(x, y, drift=0):
             """把测试画面上的位置换算成浏览器坐标，工具栏控件则直接使用其中心点。"""
             left, top, scale = js("""(() => {
                 const r=document.querySelector('video').getBoundingClientRect(), s=Math.min(r.width/640,r.height/360);
                 return [r.left+r.width/2-320*s,r.top+r.height/2-180*s,s];
             })()""")
             point = left+x*scale, top+y*scale
-            click_viewport(*point)
+            click_viewport(*point, drift=drift)
             return point
 
-        def click_viewport(x, y):
+        def click_viewport(x, y, drift=0):
             point = {'x':x, 'y':y}
             if mobile:
                 cdp.call('Input.dispatchTouchEvent', {'type':'touchStart','touchPoints':[point]}, sid)
+                if drift:
+                    cdp.call('Input.dispatchTouchEvent', {'type':'touchMove', 'touchPoints':[{'x':x, 'y':y+drift}]}, sid)
                 time.sleep(.08)
                 cdp.call('Input.dispatchTouchEvent', {'type':'touchEnd','touchPoints':[]}, sid)
             else:
@@ -163,11 +165,11 @@ def check(build, mobile, menus=False):
                 canvas = None
             return canvas
 
-        def canvas_click(index, x=180, y=110, right=False):
+        def canvas_click(index, x=180, y=110, right=False, drift=0):
             """交替命中相距较远的点；分开核对游戏子窗收到的坐标与主机回执在浏览器上的投影。"""
             frame(index)
             js("window.previousPoint=document.querySelector('.game-point')")
-            expected = click(140+x, 70+y)
+            expected = click(140+x, 70+y, drift=drift)
             for action in (('right-down', 'right-up') if right else ('client-click',)):
                 response = event(f'{action} {index} ').split()
                 assert abs(int(response[2])-x)<=2 and abs(int(response[3])-y)<=2, (response, x, y)
@@ -197,6 +199,14 @@ def check(build, mobile, menus=False):
             return
         first = sidebar(35, 1)
         canvas_click(1)
+        if mobile:
+            # 小屏上不足 4 个屏幕像素的漂移已经超过游戏的 5 像素阈值，仍应按起点点击。
+            canvas_click(1, 155, 83, drift=3.9)
+            # 真正的拖动仍须到达游戏；等待对应的回执，不能将它当成下一次点击的落点。
+            js("window.previousPoint=document.querySelector('.game-point')")
+            click(320, 180, drift=22)
+            event('render-scroll')
+            wait_for(lambda: js("!!document.querySelector('.game-point') && document.querySelector('.game-point')!==window.previousPoint"), 2)
         # 客户区左上、右下、右上、左下，覆盖缩放、上下留黑及客户端内的非中心点。
         for mode in ('game', 'list', 'direct'):
             js(f"document.querySelector('#mode').value='{mode}';document.querySelector('#mode').dispatchEvent(new Event('change'))")

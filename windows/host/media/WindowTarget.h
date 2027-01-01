@@ -24,6 +24,8 @@ public:
     // 固定共享锁定单个游戏。跟随共享只锁定工作台，每一代客户端单独验证并持有独立标记。
     std::shared_ptr<WindowTarget> withClientFollowing() const;
     bool isWorkbench() const;
+    // 仅识别已绑定的独立窗口或本代游戏，不参与窗口发现与授权。
+    bool isStoneAge() const;
     bool followsClients() const { return follow_; }
     bool hostsGames() const { return follow_ || game_ != nullptr; }
     // 只交换完整的不可变身份快照。输入端保留旧快照用于释放已经按下的键。

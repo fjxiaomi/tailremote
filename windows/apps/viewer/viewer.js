@@ -14,6 +14,8 @@ let modeChosen = false;
 const keys = new Set();
 // 保存物理按钮而非映射后的按钮，左右键同时按住时也能正确配对松手。
 const buttons = new Set();
+// 只在游戏点选时保存本次触点；进入拖动、松手或取消后立即作废。
+let touchAnchor = null;
 const rightMode = $('rightMode');
 
 // 只改变本次连接的远程指针，切换前结束旧手势，不修改本地鼠标或其他页面的状态。
@@ -46,11 +48,12 @@ function releaseInput() {
   }
   keys.clear();
   buttons.clear();
+  touchAnchor = null;
 }
 
-// 只有主机确认了独立游戏层才提供列表和直控选项。模式只改变游戏左键时序，不改变授权范围。
+// 仅为主机确认的游戏窗口提供列表和直控选项。模式只改变游戏按键时序，不改变授权范围。
 function syncGameMode(s) {
-  if (s?.ready && s.hostedGame && s.channel.readyState === 'open') {
+  if (s?.ready && s.gamePointer && s.channel.readyState === 'open') {
     const mode = $('mode').value;
     s.channel.send(mode === 'list' ? 'game-list' : mode === 'direct' ? 'game-direct' : 'game-tap');
   }
@@ -218,7 +221,7 @@ $('login').onsubmit = async e => {
   };
   // 回执只属于发送输入的当前连接，不能显示上一个共享应用的落点。
   channel.addEventListener('message', ({ data }) => {
-    if (s !== current || !s.ready || !s.hostedGame || typeof data !== 'string') return;
+    if (s !== current || !s.ready || !s.gamePointer || typeof data !== 'string') return;
     const point = /^game-point (\d{1,5}) (\d{1,5})$/.exec(data);
     if (point && +point[1] <= 65535 && +point[2] <= 65535) showGamePoint(s, +point[1], +point[2]);
   });
@@ -255,13 +258,13 @@ $('login').onsubmit = async e => {
     if (s !== current) return releaseLease(result.lease);
     s.lease = result.lease;
     s.mobileGame = result.mobileGame === true;
-    s.hostedGame = result.hostedGame === true;
+    s.gamePointer = result.gamePointer === true || result.hostedGame === true;
     const mode = $('mode');
-    mode.querySelector('[value="game"]').textContent = s.hostedGame ? '游戏点选' : '游戏按键';
+    mode.querySelector('[value="game"]').textContent = s.gamePointer ? '游戏点选' : '游戏按键';
     for (const [value, label] of [['list', '列表定点'], ['direct', '游戏直控']]) {
       const option = mode.querySelector(`[value="${value}"]`);
-      if (s.hostedGame && !option) mode.add(new Option(label, value));
-      if (!s.hostedGame && option) {
+      if (s.gamePointer && !option) mode.add(new Option(label, value));
+      if (!s.gamePointer && option) {
         if (mode.value === value) modeChosen = false;
         option.remove();
       }
@@ -311,9 +314,21 @@ function position(e) {
 for (const action of ['down','move','up']) {
   video.addEventListener(`pointer${action}`, e => {
     if (!e.isPrimary || !current?.ready) return;
-    const p = position(e);
+    let p = position(e);
     if (!p) return;
     e.preventDefault();
+    // 手机缩小工作台后，手指轻微漂移就可能跨过主机的游戏像素阈值，误触发拖动。
+    // 在屏幕上先过滤 4 个 CSS 像素以内的抖动；一旦拖出范围，即使回来也不再吸附。
+    if (action === 'down') {
+      const tap = current.gamePointer && e.pointerType === 'touch' && ['game', 'list'].includes($('mode').value);
+      touchAnchor = tap ? { id: e.pointerId, x: e.clientX, y: e.clientY, point: p } : null;
+    } else if (touchAnchor?.id === e.pointerId) {
+      if (Math.hypot(e.clientX - touchAnchor.x, e.clientY - touchAnchor.y) <= 4) {
+        if (action === 'move') return;
+        p = touchAnchor.point;
+      }
+      touchAnchor = null;
+    }
     // 鼠标多键组合时其余按钮的变化会通过 pointermove 上报。
     const mask = [1,4,2,8,16][e.button];
     const held = !!(mask && (e.buttons & mask));

@@ -149,19 +149,28 @@ std::shared_ptr<WindowTarget> WindowTarget::withHostedGame() const {
     return result;
 }
 
-// 没有启动游戏时也能从面板添加九州工作台。进程名仅决定是否显示授权问题。
-bool WindowTarget::isWorkbench() const {
-    if (!usesWinit()) return false;
+// 仅用于选择兼容策略。不能凭进程名附加窗口，调用方仍须复核窗口实例。
+static bool imageNameIs(DWORD pid, const wchar_t* expected) {
     std::wstring path(32768, L'\0');
     DWORD size = DWORD(path.size());
-    // 原窗口句柄只持有进程同步权限。仅在本机识别工作台时临时查询映像名。
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid_);
+    // 原窗口句柄只持有进程同步权限，临时查询映像名后立即关闭查询句柄。
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!process) return false;
     const bool queried = QueryFullProcessImageNameW(process, 0, path.data(), &size) != FALSE;
     CloseHandle(process);
-    if (!queried || !valid()) return false;
+    if (!queried) return false;
     const auto base = wcsrchr(path.c_str(), L'\\');
-    return base && _wcsicmp(base + 1, L"jz-desktop.exe") == 0;
+    return base && _wcsicmp(base + 1, expected) == 0;
+}
+
+// 没有启动游戏时也能从面板添加九州工作台。进程名仅决定是否显示授权问题。
+bool WindowTarget::isWorkbench() const {
+    return usesWinit() && imageNameIs(pid_, L"jz-desktop.exe") && valid();
+}
+
+bool WindowTarget::isStoneAge() const {
+    const auto& input = game_ ? *game_ : *this;
+    return classIs(input.window_, L"SDL_app") && imageNameIs(input.pid_, L"九州石器.exe") && valid();
 }
 
 std::shared_ptr<WindowTarget> WindowTarget::withClientFollowing() const {

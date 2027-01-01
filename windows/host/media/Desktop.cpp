@@ -458,8 +458,7 @@ bool Desktop::initWindowReadback(const Display& display, std::string* err) {
 bool Desktop::refreshWindowCapture(const Display& source) {
     if (monitorCapture_ || !graphics_ || !source.target || !source.window ||
         source.window != source.target->handle() || !source.target->valid() ||
-        IsIconic(source.window) || !IsWindowVisible(source.window) ||
-        !currentProcessSessionState().allowsWindow(source.allowLockedWindow)) return false;
+        IsIconic(source.window) || !IsWindowVisible(source.window) || isCurrentProcessSessionLocked()) return false;
     // 先启动替代帧池再释放旧帧池。创建失败仍保留现有采集，绝不退回显示器或桌面截图。
     auto next = GraphicsCapture::create(monitor_, device_.Get(), source.window, false, false,
                                         nullptr, nullptr, hdr_, true);

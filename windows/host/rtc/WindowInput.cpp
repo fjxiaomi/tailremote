@@ -1,11 +1,12 @@
 #include "WindowInput.h"
+#include "GamePress.h"
 #include "media/WindowMenu.h"
 #include <cstdlib>
 
 namespace tv {
 WindowInput::WindowInput(std::shared_ptr<WindowTarget> target)
-    : owner_(std::move(target)), target_(owner_), winit_(owner_->usesWinit()) {
-    if (owner_->hostsGames()) holdWorker_ = std::jthread([this](std::stop_token stop) { waitForHold(stop); });
+    : owner_(std::move(target)), target_(owner_), stoneAge_(owner_->isStoneAge()), winit_(owner_->usesWinit()) {
+    if (owner_->hostsGames() || stoneAge_) holdWorker_ = std::jthread([this](std::stop_token stop) { waitForHold(stop); });
 }
 
 // 长按不能依赖后续移动包，也不能在 WebRTC 收包线程中休眠。取消、换手势或退出均可唤醒等待。
@@ -72,13 +73,16 @@ void WindowInput::syncClient() {
     }
     lastClick_ = {};
     target_ = std::move(next);
+    stoneAge_ = target_->isStoneAge();
+    nextGameHover_ = 0;
 }
 
 void WindowInput::setGameMode(GameMode mode) {
-    if (!owner_->hostsGames()) return;
     std::lock_guard lock(gestureMutex_);
+    if (!owner_->hostsGames() && !stoneAge_) return;
     cancelGamePress();
     gameMode_ = mode;
+    nextGameHover_ = 0;
 }
 
 void WindowInput::cancelGamePress() {
@@ -86,13 +90,32 @@ void WindowInput::cancelGamePress() {
     gestureChanged_.notify_one();
 }
 
-// 从实际投递的客户区点反算到工作台画面。回执只表示窗口消息入队，不代表游戏业务已处理。
+HWND WindowInput::gestureWindow() const {
+    if (target_->gameInput()) return target_->gameInput();
+    return stoneAge_ ? target_->handle() : nullptr;
+}
+
+// 托管窗口必须与已合成的游戏层一致。独立窗口只取客户区，标题栏和窗口边框不属于游戏。
+bool WindowInput::gestureArea(RECT& screen) const {
+    if (target_->gameInput()) return target_->inputGameArea(screen);
+    POINT origin{};
+    const HWND game = gestureWindow();
+    if (!game || !GetClientRect(game, &screen) || !ClientToScreen(game, &origin)) return false;
+    OffsetRect(&screen, origin.x, origin.y);
+    return !IsRectEmpty(&screen);
+}
+
+// 从实际投递的客户区点反算到共享画面。回执只表示窗口消息入队，不代表游戏业务已处理。
 void WindowInput::rememberGamePoint(POINT client) {
     RECT root{}, area{};
-    if (!target_->gameFrame(root, area) || !ClientToScreen(target_->gameInput(), &client) ||
+    if (!target_->frame(root) || !gestureArea(area) || !ClientToScreen(gestureWindow(), &client) ||
         !PtInRect(&area, client)) return;
-    gamePoint_ = POINT{MulDiv(client.x - root.left, 65535, root.right - root.left - 1),
-                       MulDiv(client.y - root.top, 65535, root.bottom - root.top - 1)};
+    // 九州按完整画幅取像素，回显该像素中心；其他游戏保留首末像素对齐的原有坐标约定。
+    const auto normalized = [this](LONG pixel, LONG extent) {
+        return stoneAge_ ? MulDiv(2 * pixel + 1, 65535, 2 * extent) : MulDiv(pixel, 65535, extent - 1);
+    };
+    gamePoint_ = POINT{normalized(client.x - root.left, root.right - root.left),
+                       normalized(client.y - root.top, root.bottom - root.top)};
 }
 
 std::optional<POINT> WindowInput::takeGamePoint() {
@@ -102,27 +125,22 @@ std::optional<POINT> WindowInput::takeGamePoint() {
     return point;
 }
 
-// SDL 2.0.10 先用移动消息更新位置，再按同一条消息的按键位生成按钮事件。若单独定位后
-// 再改变按键状态，插入的离开通知可能已将位置改回本机光标。定位时直接携带变化后的状态，
-// 紧随其后的标准按钮消息保持同一状态，兼容按 Windows 消息处理的控件而不产生第二次 SDL 点击。
+// 保持消息批次紧凑，避免在两个按键边沿之间等待客户端线程或再次遍历窗口树。
 bool WindowInput::commitGamePress(bool tap) {
     const auto press = *gamePress_;
     cancelGamePress();
-    HWND game = target_->gameInput();
+    const HWND game = gestureWindow();
     RECT area{};
-    if (!interactive(game) || !target_->inputGameArea(area) || !EqualRect(&area, &press.area)) return false;
+    if (!interactive(game) || !gestureArea(area) || !EqualRect(&area, &press.area)) return false;
     const LPARAM position = MAKELPARAM(press.client.x, press.client.y);
     const bool right = press.button == MK_RBUTTON;
     const UINT down = clickMessage(game, right ? WM_RBUTTONDOWN : WM_LBUTTONDOWN, press.button, press.client);
-    const WORD pressed = press.modifiers | press.button;
-    if (!target_->contains(game) || !PostMessageW(game, WM_MOUSEMOVE, pressed, position)) return false;
-    if (!PostMessageW(game, down, pressed, position)) {
-        // 移动消息本身就可能产生按下，后续投递失败也要尝试清理，不能改投其他窗口。
-        post(game, right ? WM_RBUTTONUP : WM_LBUTTONUP, press.modifiers, position);
-        return false;
-    }
-    if (tap) PostMessageW(game, WM_MOUSEMOVE, press.modifiers, position);
-    const bool released = tap && PostMessageW(game, right ? WM_RBUTTONUP : WM_LBUTTONUP, press.modifiers, position);
+    const auto kind = stoneAge_ ? (tap ? GamePressKind::FrameTap : GamePressKind::FrameHold)
+                                : (tap ? GamePressKind::Tap : GamePressKind::Hold);
+    if (!target_->contains(game)) return false;
+    const auto result = postGamePress(game, down, press.button, press.modifiers, press.client, kind);
+    if (result == GamePressResult::Failed) return false;
+    const bool released = result == GamePressResult::Released;
     focused_ = game;
     needClick_ = false;
     lastGamePoint_ = position;
@@ -146,7 +164,7 @@ bool WindowInput::handlePendingGamePress(DWORD flags, POINT screen) {
     }
     const auto& press = *gamePress_;
     POINT client = screen;
-    if (!ScreenToClient(target_->gameInput(), &client)) {
+    if (!ScreenToClient(gestureWindow(), &client)) {
         cancelGamePress();
         return true;
     }
@@ -305,6 +323,14 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
     POINT screen{frame.left + MulDiv(point_.x, frame.right - frame.left - 1, 65535),
                  frame.top + MulDiv(point_.y, frame.bottom - frame.top - 1, 65535)};
     if (menuInput(flags, {screen.x-frame.left, screen.y-frame.top})) return;
+    if (stoneAge_ && visible) {
+        // 用整个采集帧还原像素，不能把工作台内的游戏另行拉伸。菜单和工作台其余部分仍走原映射。
+        const POINT pixel{frame.left + gamePixel(point_.x, frame.right - frame.left),
+                          frame.top + gamePixel(point_.y, frame.bottom - frame.top)};
+        RECT area{};
+        if (gamePress_ || drag_ == gestureWindow() ||
+            (gestureArea(area) && (PtInRect(&area, pixel) || PtInRect(&area, screen)))) screen = pixel;
+    }
     if (gamePress_ && handlePendingGamePress(flags, screen)) return;
     // 按住期间模拟会话自己的捕获，不调用系统 SetCapture。即使窗口缩小也要清理原来的按下状态。
     HWND dest = drag_ ? drag_ : (visible ? hit(screen) : nullptr);
@@ -333,6 +359,13 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
         const auto earliest = lastWorkbenchPress_ + std::chrono::milliseconds(2);
         if (std::chrono::steady_clock::now() < earliest) std::this_thread::sleep_until(earliest);
     }
+    if (stoneAge_ && dest == gestureWindow() && msg == WM_MOUSEMOVE && !buttons_) {
+        // 客户端每轮只取一条移动，后台离开还会再产生一条。限流空闲悬停，避免旧轨迹把点击堵在队尾。
+        // 按钮包自带精确位置，不依赖最后一次悬停；直控也只限制空闲移动，拖动、滚轮和按键边沿不丢弃。
+        const auto now = GetTickCount64();
+        if (now < nextGameHover_) return;
+        nextGameHover_ = now + 100;
+    }
     if (!up && (!visible || !interactive(dest))) return;
     if (up && !target_->contains(dest)) return;
     // 只读取该会话的左右 Ctrl 和 Shift 扫描码，不借用本机键盘的实时状态。
@@ -343,11 +376,11 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
     POINT client = screen;
     if (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL && !ScreenToClient(dest, &client)) return;
     if (msg == WM_RBUTTONDOWN) beforeRight_ = WindowMenu::visiblePopups(dest);
-    const bool gameButton = dest == target_->gameInput() && (mask == MK_LBUTTON || mask == MK_RBUTTON);
+    const bool gameButton = dest == gestureWindow() && (mask == MK_LBUTTON || mask == MK_RBUTTON);
     if (gameButton && !up && !buttons_) {
         // 在同一帧内核对命中点、当前游戏层和实际客户区。切换或移动途中不使用旧屏幕坐标。
         RECT area{}, live{}, bounds{};
-        if (!target_->inputGameArea(area) || !target_->frame(live) || !EqualRect(&live, &frame) ||
+        if (!gestureArea(area) || !target_->frame(live) || !EqualRect(&live, &frame) ||
             !PtInRect(&area, screen) || !GetClientRect(dest, &bounds) || !PtInRect(&bounds, client)) return;
         if (gameMode_ != GameMode::Direct) {
             gamePress_ = GamePress{client, area, mask, WORD(state & ~mask),
@@ -360,11 +393,14 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
     const LPARAM location = MAKELPARAM(client.x, client.y);
     // 目标已隐藏或被对话框禁用时，仍应允许原按键抬起，但不能继续发送移动。
     const bool moveBeforeButton = mask && (flags & MOUSEEVENTF_MOVE) && (!up || (visible && interactive(dest)));
+    // 直控的按下、跨帧长按和拖动的松手都可能单独到达。仅保护真实游戏按键，
+    // 取消操作、断开和切换客户端时补发的释放不带位置，不得为其合成新的移动。
+    const bool anchor = stoneAge_ && gameButton && moveBeforeButton && canFrameGamePoint(dest, client);
     bool flushBatch = false;
     if (moveBeforeButton) {
         // Winit 过滤相同位置的移动；本地光标在别处时，离开通知又会清掉界面的悬停位置。
-        // 仅对主客户区先补一个相邻像素的移动，再回到按钮精确位置。游戏和普通控件
-        // 仍只收到一次真实移动。连发期间不重复执行窗口树查询，不改变系统指针及焦点。
+        // 工作台只在按键前补一个相邻像素的移动，与游戏按键后的分帧处理互斥。
+        // 连发期间不重复执行窗口树查询，不改变系统指针及焦点。
         RECT bounds{};
         flushBatch = winit_ && dest == target_->handle() && GetClientRect(dest, &bounds) &&
                      bounds.right > 1 && PtInRect(&bounds, client);
@@ -384,6 +420,7 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
             post(dest, mask == MK_LBUTTON ? WM_LBUTTONUP : WM_RBUTTONUP, state & ~mask, location);
         return;
     }
+    if (anchor) anchorGameEdge(dest, state, client);
     if (msg == WM_RBUTTONUP && moveBeforeButton) target_->requestMenu(dest, client, std::move(beforeRight_));
     if (gameButton && up && moveBeforeButton) rememberGamePoint(client);
     // Iced 在一批消息结束时才用最后的指针位置判断按钮命中。后台窗口会收到异步

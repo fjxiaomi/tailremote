@@ -124,8 +124,11 @@ void Share::connect(Rtc& rtc, const std::string& ip, const http::Request& req, h
     lease_ = settings::generateLocalKey();
     if (stopping || lease_.empty() || !target_->valid()) { res.status = 503; return; }
     auto result = MutJsonDoc::object();
-    // 带独立渲染层的模拟器通常消费按下和释放，而不是编辑框的字符消息。
-    result.root().set("sdp", answer).set("lease", lease_).set("gameKeys", embedded)
+    // 独立九州窗口只启用游戏手势，不授予跟随权限，也不改变采集方式。
+    const bool gamePointer = target_->hostsGames() || target_->isStoneAge();
+    result.root().set("sdp", answer).set("lease", lease_)
+                 .set("gameKeys", embedded || gamePointer)
+                 .set("gamePointer", gamePointer)
                  .set("mobileGame", mobileGame).set("hostedGame", target_->hostsGames());
     res.set_content(result.dump(), "application/json");
     diagnosticAt_ = GetTickCount64() + 3500;
