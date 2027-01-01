@@ -1,15 +1,16 @@
 #include "HostedCapture.h"
+#include "WindowMenu.h"
 #include "MediaClock.h"
 #include <algorithm>
 
 namespace tv {
 std::unique_ptr<HostedCapture> HostedCapture::create(const Display& source, ID3D11Device* device, std::string* err) {
-    if (!source.target || !source.target->hostsGames() || !source.target->valid()) return {};
+    if (!source.target || !source.target->valid()) return {};
     auto result = std::make_unique<HostedCapture>();
     result->target_ = source.target;
     result->monitor_ = source.monitor;
     // 尚未添加客户端的工作台也能上线。固定授权仍须在初始化时成功绑定指定游戏。
-    if (source.target->followsClients()) return result;
+    if (!source.target->gameLayer()) return result;
     result->layer_ = GraphicsCapture::create(source.monitor, device, source.target->gameLayer(),
                                               false, false, err, nullptr, false, true);
     if (!result->layer_ || !source.target->valid()) return {};
@@ -18,18 +19,20 @@ std::unique_ptr<HostedCapture> HostedCapture::create(const Display& source, ID3D
 }
 
 HostedCapture::~HostedCapture() {
+    clearMenu();
     if (client_) client_->publishGameArea(std::nullopt);
     if (target_->followsClients()) target_->publishClient(nullptr);
 }
 
 void HostedCapture::publishLayout() {
+    if (menuOwner_ && menuImage_ && menu_ && menu_->valid(*menuOwner_)) menuOwner_->publishMenu(menu_);
     // 新游戏未出首帧时，不能复用前一代同位置的映射。
     if (client_ && (!target_->followsClients() || !IsRectEmpty(&previous_))) client_->publishGameArea(previous_);
     // 在纯工作台画面完成转换之前保留已封闭的旧快照，防止迟到点击穿透到旧游戏下方。
     if (!client_ && target_->followsClients()) target_->publishClient(nullptr);
 }
 
-void HostedCapture::refreshFollowing(ID3D11Device* device) {
+void HostedCapture::refreshGame(ID3D11Device* device) {
     RECT root{}, area{};
     if (!client_ || !client_->gameFrame(root, area)) return;
     auto next = GraphicsCapture::create(monitor_, device, client_->gameLayer(), false, false, nullptr, nullptr, false, true);
@@ -43,6 +46,7 @@ void HostedCapture::dropClient(ULONGLONG retryDelay) {
     layer_.reset();
     game_.Reset();
     composite_.Reset();
+    forceFrame_ = true;
     previous_ = {};
     waitingSince_ = 0;
     nextSearch_ = GetTickCount64() + retryDelay;
@@ -87,6 +91,55 @@ bool copyFrame(ID3D11DeviceContext* context, ID3D11Texture2D* source, ComPtr<ID3
     context->CopyResource(dest.Get(), source);
     return true;
 }
+}
+
+// 先撤销点击映射再丢弃纹理。菜单窗口消失时不触发整条视频重启。
+void HostedCapture::clearMenu() {
+    if (menuOwner_) menuOwner_->publishMenu(nullptr);
+    menuOwner_.reset();
+    menu_.reset();
+    menuImage_.Reset();
+    menuCapture_.reset();
+}
+
+bool HostedCapture::readMenu(ID3D11DeviceContext* context) {
+    auto scope = client_ ? client_ : target_;
+    bool changed = false;
+    if (menu_ && (scope != menuOwner_ || !menu_->valid(*scope))) {
+        changed = menuImage_ != nullptr;
+        clearMenu();
+    }
+    if (!menu_ && GetTickCount64() >= nextMenuSearch_) {
+        nextMenuSearch_ = GetTickCount64() + 45;
+        auto candidate = WindowMenu::find(*scope);
+        if (!candidate) return changed;
+        ComPtr<ID3D11Device> device;
+        context->GetDevice(&device);
+        auto pool = GraphicsCapture::create(monitor_, device.Get(), candidate->popup->handle(),
+                                            false, false, nullptr, nullptr, false, true);
+        if (!pool || !candidate->valid(*scope)) return changed;
+        menu_ = std::move(candidate);
+        menuOwner_ = scope;
+        menuCapture_ = std::move(pool);
+    }
+    if (!menuCapture_) return changed;
+    // 主画面和菜单可能以不同的帧率更新。菜单自身失败时只撤销这一层，禁止回退到屏幕截取。
+    bool failed = false, mismatch = false;
+    const bool fresh = menuCapture_->read(0, [&](ID3D11Texture2D* frame, auto size) {
+        D3D11_TEXTURE2D_DESC src{}, dst{};
+        frame->GetDesc(&src);
+        background_->GetDesc(&dst);
+        const auto& rect = menu_->actual;
+        mismatch = size.Width != rect.right-rect.left || size.Height != rect.bottom-rect.top ||
+            src.Width != UINT(size.Width) || src.Height != UINT(size.Height) || src.Format != dst.Format ||
+            !copyFrame(context, frame, menuImage_, nullptr);
+    }, &failed, nullptr);
+    if (failed || mismatch || !menu_->valid(*scope)) {
+        changed |= menuImage_ != nullptr;
+        clearMenu();
+        return changed;
+    }
+    return changed || fresh;
 }
 
 CaptureResult HostedCapture::read(GraphicsCapture& main, ID3D11DeviceContext* context, unsigned timeout,
@@ -167,12 +220,28 @@ CaptureResult HostedCapture::read(GraphicsCapture& main, ID3D11DeviceContext* co
         area = {};
         if (!client_ || !present) waitingSince_ = 0;
     }
-    if (composite_ && !changed && !gameChanged && EqualRect(&previous_, &area))
+    const bool menuChanged = readMenu(context);
+    if (!changed && !gameChanged && !menuChanged && EqualRect(&previous_, &area) && !forceFrame_)
         return CaptureResult::Timeout;
-    if (!copyFrame(context, background_.Get(), composite_, err)) return CaptureResult::Error;
-    if (show) context->CopySubresourceRegion(composite_.Get(), 0, UINT(area.left), UINT(area.top), 0, game_.Get(), 0, nullptr);
-    timestamp = changed || gameChanged ? std::max(main.captureTimeNs(), show ? layer_->captureTimeNs() : uint64_t{})
-                                       : mediaNowNs();
+    forceFrame_ = false;
+    // 没有附加层时直接转换主纹理；菜单关闭时使用从未叠加过的背景，不能留下一张旧菜单。
+    if (show || menuImage_) {
+        if (!copyFrame(context, background_.Get(), composite_, err)) return CaptureResult::Error;
+        if (show) context->CopySubresourceRegion(composite_.Get(), 0, UINT(area.left), UINT(area.top), 0, game_.Get(), 0, nullptr);
+        if (menuImage_) {
+            const RECT rect = menu_->shown;
+            D3D11_TEXTURE2D_DESC desc{};
+            composite_->GetDesc(&desc);
+            if (rect.left < 0 || rect.top < 0 || rect.right > LONG(desc.Width) || rect.bottom > LONG(desc.Height)) {
+                clearMenu();
+            } else {
+                D3D11_BOX box{0, 0, 0, UINT(rect.right-rect.left), UINT(rect.bottom-rect.top), 1};
+                context->CopySubresourceRegion(composite_.Get(), 0, UINT(rect.left), UINT(rect.top), 0, menuImage_.Get(), 0, &box);
+            }
+        }
+    } else composite_.Reset();
+    timestamp = menuChanged || (!changed && !gameChanged) ? mediaNowNs() :
+        std::max(main.captureTimeNs(), show ? layer_->captureTimeNs() : uint64_t{});
     previous_ = area;
     return CaptureResult::Frame;
 }

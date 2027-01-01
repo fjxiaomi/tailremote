@@ -13,10 +13,63 @@ import time
 from app_sharing_smoke import CDPClient, find_chrome, launch_chrome, lines, stop, wait_for
 
 
-def check(build, mobile):
+def check_menus(js, click, toggle_right, event):
+    """在解码后的视频里测量菜单像素，不能仅凭主机看到弹窗判定远端可见。"""
+    def color(x, y):
+        return js(f"""(() => {{
+            const c=document.createElement('canvas').getContext('2d');
+            c.drawImage(document.querySelector('video'),{x},{y},1,1,0,0,1,1);
+            return [...c.getImageData(0,0,1,1).data].slice(0,3);
+        }})()""")
+
+    def blue(x, y):
+        r, g, b = color(x, y)
+        return b > max(r, g)+65
+
+    def green(x, y):
+        r, g, b = color(x, y)
+        return g > max(r, b)+65
+
+    toggle_right(True)
+    click(140, 100)
+    event('right')
+    _, x, y = event('menu-item ').split()
+    x, y = int(x), int(y)
+    wait_for(lambda: not blue(x, y), 4)
+    click(x, y)
+    assert event('native-end ') == 'native-end 102'
+    wait_for(lambda: blue(x, y), 4)
+    print('PASS: 原生右键菜单可见、点选第二项、关闭后静止背景恢复', flush=True)
+    click(310, 140)
+    event('right')
+    event('other-menu')
+    time.sleep(.5)
+    assert blue(345, 180), '错误地采集了另一个窗口的菜单'
+    click(610, 310)
+    event('right')
+    event('owned-menu')
+    wait_for(lambda: green(540, 275), 4)
+    click(540, 275)
+    _, x, y = event('menu-click ').split()
+    assert abs(int(x)-44)<=2 and abs(int(y)-39)<=2, (x,y)
+    wait_for(lambda: blue(540, 275), 4)
+    click(440, 105)
+    event('right')
+    event('owned-menu')
+    wait_for(lambda: green(480, 155), 4)
+    click(180, 95)
+    event('menu-dismissed')
+    wait_for(lambda: blue(480, 155), 4)
+    toggle_right(False)
+    click(360, 110)
+    event('click ')
+    print('PASS: 独立菜单边缘合成、坐标还原、外点不穿透、拒绝非所属菜单', flush=True)
+
+
+def check(build, mobile, menus=False):
     """从没有客户端开始，检查画面和点击同时切换，过程中不刷新网页或重新登录。"""
     with contextlib.ExitStack() as stack:
-        fixture = subprocess.Popen([build / 'app-share-fixture.exe', '--follow'], stdout=subprocess.PIPE)
+        fixture = subprocess.Popen([build / 'app-share-fixture.exe', '--menus' if menus else '--follow'], stdout=subprocess.PIPE)
         stack.callback(stop, fixture)
         event = lines(fixture)
         game = event('ready ').split()[2]
@@ -24,7 +77,7 @@ def check(build, mobile):
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         host = subprocess.Popen([build / 'TailRemote.Apps.exe', '--port', str(port),
-                                 '--share-workbench', 'desk='+game], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                                 '--share' if menus else '--share-workbench', 'desk='+game], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         stack.callback(stop, host)
         code = secrets.token_hex(12)
         host.stdin.write((code+'\n').encode())
@@ -59,7 +112,8 @@ def check(build, mobile):
             return not hidden and width == 640
 
         wait_for(connected, 25)
-        assert js('!!document.querySelector("#mode option[value=direct]")')
+        if not menus:
+            assert js('!!document.querySelector("#mode option[value=direct]")')
         js('window.followStream=document.querySelector("video").srcObject')
 
         def frame(index):
@@ -135,6 +189,12 @@ def check(build, mobile):
             wait_for(lambda: js("document.querySelector('#rightMode').getAttribute('aria-checked')") == str(enabled).lower(), 3)
 
         frame(0)
+        if menus:
+            check_menus(js, click, toggle_right, event)
+            js('document.querySelector("#quit").click()')
+            with contextlib.suppress(Exception):
+                cdp.call('Browser.close', timeout=2)
+            return
         first = sidebar(35, 1)
         canvas_click(1)
         # 客户区左上、右下、右上、左下，覆盖缩放、上下留黑及客户端内的非中心点。
@@ -190,4 +250,4 @@ def check(build, mobile):
 
 
 if __name__ == '__main__':
-    check(Path(sys.argv[1]), '--mobile' in sys.argv)
+    check(Path(sys.argv[1]), '--mobile' in sys.argv, '--menus' in sys.argv)

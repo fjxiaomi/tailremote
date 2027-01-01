@@ -385,7 +385,8 @@ std::unique_ptr<Desktop> Desktop::create(const Display& display, std::string* er
                                          int targetWidth, int targetHeight, bool hdrOutput) {
     std::unique_ptr<Desktop> d(new Desktop());
     if (!d->init(display, err, targetWidth, targetHeight, hdrOutput)) return nullptr;
-    if (display.target && display.target->hostsGames()) {
+    // 普通应用也可能有独立的右键菜单；只有指定了授权窗口的会话才使用窗口合成器。
+    if (display.target) {
         d->hosted_ = HostedCapture::create(display, d->device_.Get(), err);
         if (!d->hosted_) return nullptr;
     }
@@ -457,18 +458,14 @@ bool Desktop::initWindowReadback(const Display& display, std::string* err) {
 bool Desktop::refreshWindowCapture(const Display& source) {
     if (monitorCapture_ || !graphics_ || !source.target || !source.window ||
         source.window != source.target->handle() || !source.target->valid() ||
-        IsIconic(source.window) || !IsWindowVisible(source.window) || isCurrentProcessSessionLocked()) return false;
+        IsIconic(source.window) || !IsWindowVisible(source.window) ||
+        !currentProcessSessionState().allowsWindow(source.allowLockedWindow)) return false;
     // 先启动替代帧池再释放旧帧池。创建失败仍保留现有采集，绝不退回显示器或桌面截图。
     auto next = GraphicsCapture::create(monitor_, device_.Get(), source.window, false, false,
                                         nullptr, nullptr, hdr_, true);
     if (!next || !source.target->valid()) return false;
-    if (hosted_ && source.target->followsClients()) {
-        hosted_->refreshFollowing(device_.Get());
-    } else if (hosted_) {
-        auto replacement = HostedCapture::create(source, device_.Get(), nullptr);
-        if (!replacement) return false;
-        hosted_ = std::move(replacement);
-    }
+    // 只刷新采集池，不能因主窗口静止或用户点“刷新”丢掉仍在显示的菜单。
+    if (hosted_) hosted_->refreshGame(device_.Get());
     graphics_ = std::move(next);
     return true;
 }

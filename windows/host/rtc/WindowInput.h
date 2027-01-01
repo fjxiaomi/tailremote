@@ -37,6 +37,11 @@ private:
     bool handlePendingGamePress(DWORD flags, POINT screen);
     void keyboard(const KEYBDINPUT& key);
     void mouse(const MOUSEINPUT& event);
+    bool menuInput(DWORD flags, POINT relative);
+    // 菜单松手只作用于同一次展示，清理按键、失焦和重新打开时不得误触。
+    std::shared_ptr<const WindowMenu> pressedMenu_;
+    DWORD menuRelease_ = 0;
+    std::vector<HWND> beforeRight_; // 在按下前记录，成功抬起后才允许采集新菜单。
     HWND hit(POINT screen) const;
     HWND keyboardTarget() const;
     bool interactive(HWND dest) const;

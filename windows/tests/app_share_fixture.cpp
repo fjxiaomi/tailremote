@@ -12,6 +12,11 @@ namespace {
 HWND editor, game, field, local, renderer, surface;
 // 不发布本地对照控件，以便在远程会话持续按键期间验证普通消息循环仍能独立响应。
 unsigned localClicks = 0;
+// 菜单回归夹具：真实系统菜单、独立绘制的弹出菜单和同进程另一窗口的干扰菜单。
+bool menus = false;
+HWND popup{};
+HMENU nativeMenu{};
+bool reportedItem = false;
 int x = 40;
 bool moving = false;
 // 工作台主界面按最后一次有效移动定位，离开后清空悬停状态，但仍会过滤重复坐标。
@@ -152,6 +157,32 @@ void clientAction(LPARAM point) {
     std::printf("active %d %llu %llu\n", index + 1, UINT_PTR(layer), UINT_PTR(canvas));
 }
 
+// 与浏览器菜单采用相同的无边框工具窗口样式。测试选择位置时不移动系统指针。
+void openTestMenu(POINT point) {
+    const LONG x = point.x;
+    ClientToScreen(game, &point);
+    if (x < 230) {
+        nativeMenu = CreatePopupMenu();
+        AppendMenuW(nativeMenu, MF_STRING, 101, L"First");
+        AppendMenuW(nativeMenu, MF_STRING, 102, L"Second");
+        AppendMenuW(nativeMenu, MF_STRING, 103, L"Third");
+        reportedItem = false;
+        const int selected = TrackPopupMenuEx(nativeMenu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_NOANIMATION,
+                                              point.x, point.y, game, nullptr);
+        DestroyMenu(nativeMenu);
+        nativeMenu = nullptr;
+        std::printf("native-end %d\n", selected);
+        return;
+    }
+    if (popup) DestroyWindow(popup);
+    const bool foreign = x < 400;
+    popup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"Chrome_WidgetWin_1", L"",
+                            WS_POPUP, point.x, point.y, 144, 124, foreign ? editor : game,
+                            nullptr, GetModuleHandleW(nullptr), nullptr);
+    ShowWindow(popup, SW_SHOWNOACTIVATE);
+    std::puts(foreign ? "other-menu" : "owned-menu");
+}
+
 LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
     case WM_APP + 1:
@@ -229,6 +260,11 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         if (hwnd == surface && hwnd == renderer) trackListLeave = w != 0;
         return 0;
     case WM_LBUTTONUP:
+        if (hwnd == popup) {
+            std::printf("menu-click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
+            DestroyWindow(hwnd);
+            return 0;
+        }
         if (hwnd == surface && hwnd == renderer && listStart != -1) {
             if (trackListLeave) KillTimer(hwnd, 3);
             if (clientNumber && (listPosition != l || (listButtons & MK_LBUTTON))) std::puts("stale-left-up");
@@ -264,6 +300,7 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_RBUTTONUP:
+        if (hwnd == game && menus) openTestMenu({LOWORD(l), HIWORD(l)});
         if (hwnd == renderer && clientNumber && !(w & MK_RBUTTON)) {
             if (listPosition != l || (listButtons & MK_RBUTTON)) std::puts("stale-right-up");
             else std::printf("right-up %d %d %d\n", clientNumber, int(LOWORD(l)), int(HIWORD(l)));
@@ -271,6 +308,10 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         return 0;
     case WM_KEYDOWN:
     case WM_KEYUP:
+        if (hwnd == popup && msg == WM_KEYDOWN && w == VK_ESCAPE) {
+            std::puts("menu-dismissed");
+            DestroyWindow(hwnd);
+        }
         if (hwnd == renderer && w == 'D') std::puts(msg == WM_KEYDOWN ? "render-down" : "render-up");
         if (hwnd == game && w == 'D') {
             moving = msg == WM_KEYDOWN;
@@ -278,6 +319,15 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_TIMER:
+        if (hwnd == game && nativeMenu && !reportedItem) {
+            RECT item{};
+            if (GetMenuItemRect(nullptr, nativeMenu, 1, &item) && !IsRectEmpty(&item)) {
+                POINT center{(item.left+item.right)/2, (item.top+item.bottom)/2};
+                ScreenToClient(game, &center);
+                std::printf("menu-item %ld %ld\n", center.x, center.y);
+                reportedItem = true;
+            }
+        }
         if (hwnd == surface && w == 3) {
             KillTimer(hwnd, 3);
             if (trackListLeave && listStart != -1) listDragged = true;
@@ -315,6 +365,7 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_DESTROY:
+        if (hwnd == popup) popup = nullptr;
         if (hwnd == game) game = nullptr;
         if (hwnd == editor) editor = nullptr;
         if (!game && !editor) PostQuitMessage(0);
@@ -373,6 +424,13 @@ int main(int argc, char** argv) {
             WS_POPUP | WS_CLIPCHILDREN, 40, 50, 640, 360, nullptr, nullptr, cls.hInstance, nullptr);
     };
     editor = make(L"TailRemote · Editor");
+    menus = argc == 2 && std::strcmp(argv[1], "--menus") == 0;
+    if (menus) {
+        cls.style = 0;
+        cls.lpszClassName = L"Chrome_WidgetWin_1";
+        if (!RegisterClassW(&cls)) return 12;
+        cls.lpszClassName = L"TailRemoteTestWindow";
+    }
     follow = argc == 2 && std::strcmp(argv[1], "--follow") == 0;
     workbench = follow || (argc == 2 && std::strcmp(argv[1], "--workbench") == 0);
     if (workbench) {

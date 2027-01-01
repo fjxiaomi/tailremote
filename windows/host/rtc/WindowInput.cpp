@@ -1,4 +1,5 @@
 #include "WindowInput.h"
+#include "media/WindowMenu.h"
 #include <cstdlib>
 
 namespace tv {
@@ -38,6 +39,7 @@ void WindowInput::syncClient() {
     auto next = owner_->currentClient();
     if (!next) next = owner_;
     if (next == target_) return;
+    beforeRight_.clear();
     cancelGamePress();
     const HWND old = target_->gameInput();
     if (old) {
@@ -124,8 +126,10 @@ bool WindowInput::commitGamePress(bool tap) {
     focused_ = game;
     needClick_ = false;
     lastGamePoint_ = position;
-    if (released) rememberGamePoint(press.client);
-    else {
+    if (released) {
+        rememberGamePoint(press.client);
+        if (right) target_->requestMenu(game, press.client, std::move(beforeRight_));
+    } else {
         buttons_ |= press.button;
         drag_ = game;
     }
@@ -271,6 +275,28 @@ UINT WindowInput::clickMessage(HWND dest, UINT down, WORD mask, POINT point) {
     }
 }
 
+// 菜单位于工作台和游戏之上。右键开关开启时也能单击菜单选项；点击菜单外只取消，不穿透。
+bool WindowInput::menuInput(DWORD flags, POINT relative) {
+    auto menu = target_->menu();
+    if (pressedMenu_) {
+        if (flags & menuRelease_) {
+            auto pressed = std::move(pressedMenu_);
+            menuRelease_ = 0;
+            if (pressed == menu && (flags & MOUSEEVENTF_MOVE)) menu->select(*target_, relative);
+        }
+        return true;
+    }
+    if (!menu || drag_ || gamePress_) return false;
+    if (!menu->valid(*target_)) return true;
+    if (flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN)) {
+        if (PtInRect(&menu->shown, relative)) {
+            pressedMenu_ = menu;
+            menuRelease_ = flags & MOUSEEVENTF_LEFTDOWN ? MOUSEEVENTF_LEFTUP : MOUSEEVENTF_RIGHTUP;
+        } else menu->dismiss(*target_);
+    } else if (flags & MOUSEEVENTF_MOVE) menu->hover(*target_, relative);
+    return true;
+}
+
 void WindowInput::mouse(const MOUSEINPUT& event) {
     const DWORD flags = event.dwFlags;
     if (flags & MOUSEEVENTF_MOVE) point_ = {event.dx, event.dy};
@@ -278,6 +304,7 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
     const bool visible = target_->frame(frame);
     POINT screen{frame.left + MulDiv(point_.x, frame.right - frame.left - 1, 65535),
                  frame.top + MulDiv(point_.y, frame.bottom - frame.top - 1, 65535)};
+    if (menuInput(flags, {screen.x-frame.left, screen.y-frame.top})) return;
     if (gamePress_ && handlePendingGamePress(flags, screen)) return;
     // 按住期间模拟会话自己的捕获，不调用系统 SetCapture。即使窗口缩小也要清理原来的按下状态。
     HWND dest = drag_ ? drag_ : (visible ? hit(screen) : nullptr);
@@ -315,6 +342,7 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
     // 只有滚轮消息要求屏幕坐标，其余鼠标消息使用命中控件客户区坐标。
     POINT client = screen;
     if (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL && !ScreenToClient(dest, &client)) return;
+    if (msg == WM_RBUTTONDOWN) beforeRight_ = WindowMenu::visiblePopups(dest);
     const bool gameButton = dest == target_->gameInput() && (mask == MK_LBUTTON || mask == MK_RBUTTON);
     if (gameButton && !up && !buttons_) {
         // 在同一帧内核对命中点、当前游戏层和实际客户区。切换或移动途中不使用旧屏幕坐标。
@@ -356,6 +384,7 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
             post(dest, mask == MK_LBUTTON ? WM_LBUTTONUP : WM_RBUTTONUP, state & ~mask, location);
         return;
     }
+    if (msg == WM_RBUTTONUP && moveBeforeButton) target_->requestMenu(dest, client, std::move(beforeRight_));
     if (gameButton && up && moveBeforeButton) rememberGamePoint(client);
     // Iced 在一批消息结束时才用最后的指针位置判断按钮命中。后台窗口会收到异步
     // WM_MOUSELEAVE，若它与按钮同批处理，按下和抬起都会被丢弃。紧跟一个重绘消息

@@ -55,7 +55,7 @@ bool Desktop::isSecureDesktopActive() {
 const char* Desktop::captureMode() const {
     if (softwareGdiFallback_) return "gdi_software";
     if (wgcBridge_) return "wgc_bridge";
-    if (hosted_) return windowReadback_ ? "wgc_hosted_cpu" : "wgc_hosted";
+    if (hosted_ && hosted_->hostsGames()) return windowReadback_ ? "wgc_hosted_cpu" : "wgc_hosted";
     if (graphics_) return windowReadback_ ? "wgc_cpu" : "wgc";
     if (duplication_) return "dxgi";
     if (gdiSecureFallback_) return "gdi_secure";

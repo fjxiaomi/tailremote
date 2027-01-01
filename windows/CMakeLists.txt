@@ -61,6 +61,7 @@ add_library(media STATIC
   host/focus/TextFocusProbe.cpp
   host/media/WgcTrayBridge.cpp
   host/media/WindowTarget.cpp
+  host/media/WindowMenu.cpp
   host/media/HostedGame.cpp
   host/media/HostedCapture.cpp
   host/media/Desktop.cpp

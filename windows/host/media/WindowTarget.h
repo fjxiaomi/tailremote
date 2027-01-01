@@ -4,8 +4,10 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace tv {
+struct WindowMenu;
 // 一次本地授权只对应已确认的窗口实例，窗口销毁后禁止自动跟随同名程序或复用的句柄。
 class WindowTarget final {
 public:
@@ -34,6 +36,17 @@ public:
     // 采集线程发布工作台内的相对坐标；输入线程仅在实时布局一致时取回屏幕坐标。
     void publishGameArea(std::optional<RECT> relative);
     bool inputGameArea(RECT& screen) const;
+    // 只有本次会话投递过的右击才能开启短暂的菜单识别窗口，不能从浏览器指定弹出窗口句柄。
+    struct MenuRequest {
+        HWND source{};
+        POINT anchor{};
+        ULONGLONG until{};
+        std::vector<HWND> existing; // 右击前已可见的浮窗即使位置重合，也不得纳入本次共享。
+    };
+    void requestMenu(HWND source, POINT client, std::vector<HWND> existing);
+    MenuRequest menuRequest() const;
+    void publishMenu(std::shared_ptr<const WindowMenu> menu);
+    std::shared_ptr<const WindowMenu> menu() const;
     ~WindowTarget();
     WindowTarget(const WindowTarget&) = delete;
     WindowTarget& operator=(const WindowTarget&) = delete;
@@ -59,6 +72,8 @@ private:
     mutable std::mutex layoutMutex_;
     // 无值表示尚无可用帧，空矩形表示当前画面只含工作台，非空矩形表示已合成的游戏区域。
     std::optional<RECT> paintedArea_;
+    MenuRequest menuRequest_{}; // 下列两个字段与游戏布局共用锁，跨线程只传递不可变的命中快照。
+    std::shared_ptr<const WindowMenu> menu_;
     HWND parent_{};
     HWND window_;
     DWORD pid_;
