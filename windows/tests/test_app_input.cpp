@@ -232,13 +232,14 @@ int wmain(int argc, wchar_t** argv) {
             pointer(3, 110);
             CHECK(line() == "render-scroll");
 
-            // 同一游戏按帧取键时，快速点击必须跨过一次采样；松手后的悬停不能拖走选中行。
+            // 模拟旧版 SDL 的离开偏移。长时间停留在行内也不能提前按下，抬起位置始终取起点。
             CHECK(PostMessageW(HWND(canvas), WM_APP + 7, 1, 0));
             Control::command(list, "game-list");
             pointer(2, 15);
             Control::command(list, "cancel-window-input");
             for (int y : {30, 70, 110, 150, 190}) {
                 pointer(2, y);
+                if (y == 70) Sleep(650);
                 pointer(1, y - 8);
                 pointer(3, y + 12);
                 pointer(1, y == 190 ? 30 : y + 30);
@@ -246,22 +247,18 @@ int wmain(int argc, wchar_t** argv) {
             }
             pointer(2, 30);
             pointer(1, 105);
-            Sleep(80); // 逐帧模式下的拖动也须跨过一次采样。
+            Sleep(80); // 真正的拖动仍然保留左键按住状态。
             pointer(3, 105);
             CHECK(line() == "render-scroll");
             CHECK(PostMessageW(HWND(canvas), WM_APP + 7, 0, 0));
-            // 已确认的短按尚未到期时，切换模式、取消或关闭会话都须立即且仅释放一次。
-            auto finish = [&](int y, const char* command) {
-                pointer(2, y);
-                pointer(3, y);
-                if (command) Control::command(list, command);
-                else Control::close(list);
-                return line() == "render-click 180 " + std::to_string(y);
-            };
-            CHECK(finish(70, "game-tap"));
+            // 取消、换模式和关闭只能丢弃候选。下一个会话的首条回执不得夹带旧列表操作。
+            pointer(2, 70);
+            Control::command(list, "game-tap");
             Control::command(list, "game-list");
-            CHECK(finish(110, "cancel-window-input"));
-            CHECK(finish(150, nullptr));
+            pointer(2, 110);
+            Control::command(list, "cancel-window-input");
+            pointer(2, 150);
+            Control::close(list);
         }
         click(combined, 3);
         CHECK(line() == "render-click 180 110");

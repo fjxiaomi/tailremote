@@ -22,8 +22,8 @@ bool sidebarActive = false;
 // 并不足以判定点选成功，还需检查按住期间是否发生了列表滚动。
 LPARAM listStart = -1;
 bool listDragged = false;
-// 测试列表可切换为逐帧采样：仅收到按下和抬起两条消息不足以选中，帧内还须读到按住。
-bool pollList = false, listSampled = false;
+// 模拟后台游戏读到本机指针离开：即使没有远端拖动，跨帧按住时列表也会突然偏移。
+bool trackListLeave = false, listAnchored = false;
 LPARAM listPosition = -1;
 
 // Iced 并不在收到按钮消息时立即命中测试；它在一轮事件分发结束时统一使用当时的指针位置。
@@ -150,7 +150,10 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     case WM_MOUSEMOVE:
         if (hwnd == surface && hwnd == renderer) {
             listPosition = l;
-            if (listStart != -1 && ((w & MK_LBUTTON) || l != listStart)) listDragged = true;
+            if (listStart != -1) {
+                if ((w & MK_LBUTTON) || l != listStart) listDragged = true;
+                else listAnchored = true;
+            }
         }
         if (workbench && hwnd == game) {
             if (pointerPosition != l) pointerKnown = true;
@@ -169,17 +172,14 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_APP + 7:
-        // 定时器在渲染窗口自己的消息循环中采样，不能由发送端的时间戳代替。
-        if (hwnd == surface && hwnd == renderer) {
-            pollList = w != 0;
-            if (pollList) SetTimer(hwnd, 3, 16, nullptr);
-            else KillTimer(hwnd, 3);
-        }
+        // 仅在专门的列表测试中启用离开模拟，其他测试仍检查普通按键时序。
+        if (hwnd == surface && hwnd == renderer) trackListLeave = w != 0;
         return 0;
     case WM_LBUTTONUP:
         if (hwnd == surface && hwnd == renderer && listStart != -1) {
+            if (trackListLeave) KillTimer(hwnd, 3);
             if (listDragged || listStart != l) std::puts("render-scroll");
-            else if (pollList && !listSampled) std::puts("render-missed-frame");
+            else if (trackListLeave && (!listAnchored || listPosition != l)) std::puts("render-missed-anchor");
             else std::printf("render-click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
             listStart = -1;
         }
@@ -194,8 +194,9 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         else if (hwnd == game) std::printf("click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
         if (hwnd == surface && hwnd == renderer) {
             listStart = l;
-            listSampled = false;
+            listAnchored = false;
             listDragged = false;
+            if (trackListLeave) SetTimer(hwnd, 3, 16, nullptr);
         } else if (hwnd == renderer) std::printf("render-click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
         return 0;
     case WM_RBUTTONDOWN:
@@ -211,7 +212,8 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         return 0;
     case WM_TIMER:
         if (hwnd == surface && w == 3) {
-            if (pollList && listStart != -1 && listPosition == listStart) listSampled = true;
+            KillTimer(hwnd, 3);
+            if (trackListLeave && listStart != -1) listDragged = true;
             return 0;
         }
         if (hwnd == surface) {

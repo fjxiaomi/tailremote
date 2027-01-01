@@ -239,7 +239,7 @@ $('login').onsubmit = async e => {
     s.hostedGame = result.hostedGame === true;
     const mode = $('mode');
     mode.querySelector('[value="game"]').textContent = s.hostedGame ? '游戏点选' : '游戏按键';
-    for (const [value, label] of [['list', '列表点选'], ['direct', '游戏直控']]) {
+    for (const [value, label] of [['list', '列表定点'], ['direct', '游戏直控']]) {
       const option = mode.querySelector(`[value="${value}"]`);
       if (s.hostedGame && !option) mode.add(new Option(label, value));
       if (!s.hostedGame && option) {
