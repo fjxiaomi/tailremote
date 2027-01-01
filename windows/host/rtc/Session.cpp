@@ -175,6 +175,11 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
     if (self->windowInput_ && !self->windowReady_.load(std::memory_order_acquire)) return;
     if (data[0] >= TR_WIRE_OP_MOUSE_MOVE && data[0] <= TR_WIRE_OP_PEN) {
         self->input_.receiveBinary(data, len);
+        // 只有该连接发来的正常松手才回显落点。离开输入锁后再发送，不在释放或断线时发通知。
+        if (self->windowInput_ && data[0] == TR_WIRE_OP_MOUSE_UP) {
+            if (auto point = self->windowInput_->takeGamePoint())
+                self->sendMessage("game-point " + std::to_string(point->x) + " " + std::to_string(point->y));
+        }
         if (self->windowInput_ && data[0] >= TR_WIRE_OP_MOUSE_DOWN && data[0] <= TR_WIRE_OP_TEXT)
             self->stats->windowInteraction.store(true, std::memory_order_release);
         if (self->textFocus_ &&

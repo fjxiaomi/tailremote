@@ -84,9 +84,25 @@ void WindowInput::cancelGamePress() {
     gestureChanged_.notify_one();
 }
 
-// 旧版 SDL 在后台收到移入后可能用本地指针重新计算离开位置。若此时左键已按下，
-// 列表会把这次偏移当作拖动。点选时按同一客户区坐标连续投递定位、按下、抬起，
-// 中间不再插入带 MK_LBUTTON 的移动。超过阈值的拖动和长按则只补发起点，继续正常捕获。
+// 从实际投递的客户区点反算到工作台画面。回执只表示窗口消息入队，不代表游戏业务已处理。
+void WindowInput::rememberGamePoint(POINT client) {
+    RECT root{}, area{};
+    if (!target_->gameFrame(root, area) || !ClientToScreen(target_->gameInput(), &client) ||
+        !PtInRect(&area, client)) return;
+    gamePoint_ = POINT{MulDiv(client.x - root.left, 65535, root.right - root.left - 1),
+                       MulDiv(client.y - root.top, 65535, root.bottom - root.top - 1)};
+}
+
+std::optional<POINT> WindowInput::takeGamePoint() {
+    std::lock_guard lock(gestureMutex_);
+    const auto point = gamePoint_;
+    gamePoint_.reset();
+    return point;
+}
+
+// SDL 2.0.10 先用移动消息更新位置，再按同一条消息的按键位生成按钮事件。若单独定位后
+// 再改变按键状态，插入的离开通知可能已将位置改回本机光标。定位时直接携带变化后的状态，
+// 紧随其后的标准按钮消息保持同一状态，兼容按 Windows 消息处理的控件而不产生第二次 SDL 点击。
 bool WindowInput::commitGamePress(bool tap) {
     const auto press = *gamePress_;
     cancelGamePress();
@@ -94,23 +110,23 @@ bool WindowInput::commitGamePress(bool tap) {
     RECT area{};
     if (!interactive(game) || !target_->inputGameArea(area) || !EqualRect(&area, &press.area)) return false;
     const LPARAM position = MAKELPARAM(press.client.x, press.client.y);
-    const UINT down = clickMessage(game, WM_LBUTTONDOWN, MK_LBUTTON, press.client);
-    if (!target_->contains(game) || !PostMessageW(game, WM_MOUSEMOVE, press.modifiers, position) ||
-        !PostMessageW(game, down, press.modifiers | MK_LBUTTON, position)) return false;
-    if (tap && gameMode_ == GameMode::List) {
-        // 旧 SDL 以最近一次移动的位置解释按钮，并会在移动时同步按钮状态。两个空消息
-        // 给逐条取消息的事件循环留下采样机会，不休眠、不重复按键，也不保证跨越游戏帧。
-        // 最后在原位以松开状态定位，避免另一次带左键的移动被列表当作拖动。
-        PostMessageW(game, WM_NULL, 0, 0);
-        PostMessageW(game, WM_NULL, 0, 0);
-        PostMessageW(game, WM_MOUSEMOVE, press.modifiers, position);
+    const bool right = press.button == MK_RBUTTON;
+    const UINT down = clickMessage(game, right ? WM_RBUTTONDOWN : WM_LBUTTONDOWN, press.button, press.client);
+    const WORD pressed = press.modifiers | press.button;
+    if (!target_->contains(game) || !PostMessageW(game, WM_MOUSEMOVE, pressed, position)) return false;
+    if (!PostMessageW(game, down, pressed, position)) {
+        // 移动消息本身就可能产生按下，后续投递失败也要尝试清理，不能改投其他窗口。
+        post(game, right ? WM_RBUTTONUP : WM_LBUTTONUP, press.modifiers, position);
+        return false;
     }
-    const bool released = tap && PostMessageW(game, WM_LBUTTONUP, press.modifiers, position);
+    if (tap) PostMessageW(game, WM_MOUSEMOVE, press.modifiers, position);
+    const bool released = tap && PostMessageW(game, right ? WM_RBUTTONUP : WM_LBUTTONUP, press.modifiers, position);
     focused_ = game;
     needClick_ = false;
     lastGamePoint_ = position;
-    if (!released) {
-        buttons_ |= MK_LBUTTON;
+    if (released) rememberGamePoint(press.client);
+    else {
+        buttons_ |= press.button;
         drag_ = game;
     }
     return !tap || released;
@@ -118,7 +134,8 @@ bool WindowInput::commitGamePress(bool tap) {
 
 // 返回 true 表示本条输入已消费。游戏层移动、失效或断开时丢弃候选，不能转投工作台。
 bool WindowInput::handlePendingGamePress(DWORD flags, POINT screen) {
-    const bool up = (flags & MOUSEEVENTF_LEFTUP) != 0;
+    const WORD button = gamePress_->button;
+    const bool up = (flags & (button == MK_RBUTTON ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP)) != 0;
     if (up && !(flags & MOUSEEVENTF_MOVE)) {
         cancelGamePress();
         return true;
@@ -136,7 +153,7 @@ bool WindowInput::handlePendingGamePress(DWORD flags, POINT screen) {
         std::abs(client.y - press.client.y) <= slop) {
         if (!up) return true;
         // 若投递抬起时队列已满，保留原始捕获供正常释放路径再尝试一次。
-        return commitGamePress(true) || !(buttons_ & MK_LBUTTON);
+        return commitGamePress(true) || !(buttons_ & button);
     }
     return !commitGamePress(false);
 }
@@ -298,13 +315,18 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
     // 只有滚轮消息要求屏幕坐标，其余鼠标消息使用命中控件客户区坐标。
     POINT client = screen;
     if (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL && !ScreenToClient(dest, &client)) return;
-    if (gameMode_ != GameMode::Direct && msg == WM_LBUTTONDOWN && !buttons_ && dest == target_->gameInput()) {
-        RECT area{};
-        if (!target_->inputGameArea(area) || !PtInRect(&area, screen)) return;
-        gamePress_ = GamePress{client, area, WORD(state & ~MK_LBUTTON),
-                               std::chrono::steady_clock::now() + std::chrono::milliseconds(500)};
-        gestureChanged_.notify_one();
-        return;
+    const bool gameButton = dest == target_->gameInput() && (mask == MK_LBUTTON || mask == MK_RBUTTON);
+    if (gameButton && !up && !buttons_) {
+        // 在同一帧内核对命中点、当前游戏层和实际客户区。切换或移动途中不使用旧屏幕坐标。
+        RECT area{}, live{}, bounds{};
+        if (!target_->inputGameArea(area) || !target_->frame(live) || !EqualRect(&live, &frame) ||
+            !PtInRect(&area, screen) || !GetClientRect(dest, &bounds) || !PtInRect(&bounds, client)) return;
+        if (gameMode_ != GameMode::Direct) {
+            gamePress_ = GamePress{client, area, mask, WORD(state & ~mask),
+                                   std::chrono::steady_clock::now() + std::chrono::milliseconds(500)};
+            gestureChanged_.notify_one();
+            return;
+        }
     }
     if (mask && !up) msg = clickMessage(dest, msg, mask, client);
     const LPARAM location = MAKELPARAM(client.x, client.y);
@@ -326,9 +348,15 @@ void WindowInput::mouse(const MOUSEINPUT& event) {
             const LONG adjacent = client.x > 0 ? client.x - 1 : 1;
             PostMessageW(dest, WM_MOUSEMOVE, before, MAKELPARAM(adjacent, client.y));
         }
-        if (!PostMessageW(dest, WM_MOUSEMOVE, before, location) && !up) return;
+        // 直控与组合按键使用同样的 SDL 定位规则，普通应用仍先移动再切换按键状态。
+        if (!PostMessageW(dest, WM_MOUSEMOVE, gameButton ? state : before, location) && !up) return;
     } else if (!target_->contains(dest)) return;
-    if (!PostMessageW(dest, msg, MAKEWPARAM(state, event.mouseData), location)) return;
+    if (!PostMessageW(dest, msg, MAKEWPARAM(state, event.mouseData), location)) {
+        if (gameButton && !up && moveBeforeButton)
+            post(dest, mask == MK_LBUTTON ? WM_LBUTTONUP : WM_RBUTTONUP, state & ~mask, location);
+        return;
+    }
+    if (gameButton && up && moveBeforeButton) rememberGamePoint(client);
     // Iced 在一批消息结束时才用最后的指针位置判断按钮命中。后台窗口会收到异步
     // WM_MOUSELEAVE，若它与按钮同批处理，按下和抬起都会被丢弃。紧跟一个重绘消息
     // 让 Winit 提交当前批次，不重发点击、不改变窗口几何，也不等待对方 UI 线程。

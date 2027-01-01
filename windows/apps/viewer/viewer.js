@@ -60,6 +60,7 @@ function close(s, message) {
   if (!s || s !== current) return;
   releaseInput();
   rightMode.setAttribute('aria-checked', 'false');
+  s.point?.remove();
   current = null;
   clearTimeout(s.timer);
   s.watchdog?.stop();
@@ -215,6 +216,12 @@ $('login').onsubmit = async e => {
     if (video.paused) playStream(s);
     video.focus();
   };
+  // 回执只属于发送输入的当前连接，不能显示上一个共享应用的落点。
+  channel.addEventListener('message', ({ data }) => {
+    if (s !== current || !s.ready || !s.hostedGame || typeof data !== 'string') return;
+    const point = /^game-point (\d{1,5}) (\d{1,5})$/.exec(data);
+    if (point && +point[1] <= 65535 && +point[2] <= 65535) showGamePoint(s, +point[1], +point[2]);
+  });
   channel.onopen = video.onloadeddata = video.oncanplay = show;
   channel.onclose = () => close(s, '控制通道已断开。');
   pc.ontrack = ({ track }) => {
@@ -264,13 +271,39 @@ $('login').onsubmit = async e => {
   } catch { close(s, '连接失败，请检查网络或浏览器支持。'); }
 };
 
-// 按实际视频宽高排除留黑；拖出边界仍要向原控件发送释放事件。
+// 触屏可能显示独立画布，点击和落点回执必须按当前可见图层的内容矩形换算，不能混用底层视频尺寸。
+function pictureBounds() {
+  const canvas = !presentation.hidden;
+  const rect = (canvas ? presentation : video).getBoundingClientRect();
+  const w = canvas ? presentation.width : video.videoWidth;
+  const h = canvas ? presentation.height : video.videoHeight;
+  if (!w || !h || !rect.width || !rect.height) return null;
+  const scale = Math.min(rect.width / w, rect.height / h);
+  const width = w * scale, height = h * scale;
+  return { left: rect.left + (rect.width - width) / 2, top: rect.top + (rect.height - height) / 2, width, height };
+}
+
+// 显示主机已投递的位置，不复用浏览器点击位置。回执不代表游戏执行结果，不截获后续手势。
+function showGamePoint(s, x, y) {
+  const box = pictureBounds();
+  if (!box || document.hidden) return;
+  const stage = $('stage').getBoundingClientRect();
+  s.point?.remove();
+  const point = s.point = document.createElement('span');
+  point.className = 'game-point';
+  point.setAttribute('aria-hidden', 'true');
+  point.style.left = `${box.left - stage.left + x / 65535 * box.width}px`;
+  point.style.top = `${box.top - stage.top + y / 65535 * box.height}px`;
+  point.onanimationend = () => point.remove();
+  $('stage').append(point);
+}
+
+// 排除画面外的留黑；拖出边界仍要向原控件发送释放事件。
 function position(e) {
-  const rect = video.getBoundingClientRect();
-  if (!video.videoWidth || !rect.width || !rect.height) return null;
-  const scale = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
-  const x = (e.clientX - rect.left - rect.width / 2) / (video.videoWidth * scale) + .5;
-  const y = (e.clientY - rect.top - rect.height / 2) / (video.videoHeight * scale) + .5;
+  const rect = pictureBounds();
+  if (!rect) return null;
+  const x = (e.clientX - rect.left) / rect.width;
+  const y = (e.clientY - rect.top) / rect.height;
   if (!buttons.size && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
   return { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) };
 }

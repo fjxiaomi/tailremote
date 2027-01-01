@@ -31,6 +31,7 @@ bool listDragged = false;
 // 模拟后台游戏读到本机指针离开：即使没有远端拖动，跨帧按住时列表也会突然偏移。
 bool trackListLeave = false, listAnchored = false;
 LPARAM listPosition = -1;
+WPARAM listButtons = 0; // 记录游戏收到的定位状态，避免只核对按钮消息自带的坐标。
 
 // Iced 并不在收到按钮消息时立即命中测试；它在一轮事件分发结束时统一使用当时的指针位置。
 // 即使按钮本身的坐标正确，后续离开消息也可能让同一批按下和抬起全部失效。
@@ -191,6 +192,7 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     case WM_MOUSEMOVE:
         if (hwnd == surface && hwnd == renderer) {
             listPosition = l;
+            listButtons = w;
             if (listStart != -1) {
                 if ((w & MK_LBUTTON) || l != listStart) listDragged = true;
                 else listAnchored = true;
@@ -212,6 +214,10 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
             std::puts(pressed ? "pressed-left" : "missed-press");
         }
         return 0;
+    case WM_APP + 9:
+        // 不再以抬起前额外产生的拖动来推断是否发生了真实按下。
+        if (hwnd == surface && hwnd == renderer) std::puts(listStart == -1 ? "idle" : "held");
+        return 0;
     case WM_APP + 8:
         if (hwnd == surface && hwnd == renderer) {
             clientNumber = int(w);
@@ -225,7 +231,8 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     case WM_LBUTTONUP:
         if (hwnd == surface && hwnd == renderer && listStart != -1) {
             if (trackListLeave) KillTimer(hwnd, 3);
-            if (listDragged || listStart != l) std::puts("render-scroll");
+            if (clientNumber && (listPosition != l || (listButtons & MK_LBUTTON))) std::puts("stale-left-up");
+            else if (listDragged || listStart != l) std::puts("render-scroll");
             else if (trackListLeave && (!listAnchored || listPosition != l)) std::puts("render-missed-anchor");
             else if (clientNumber) std::printf("client-click %d %d %d\n", clientNumber, int(LOWORD(l)), int(HIWORD(l)));
             else std::printf("render-click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
@@ -241,6 +248,7 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         if (hwnd == game && workbench) pendingButtons.push_back({true, l});
         else if (hwnd == game) std::printf("click %d %d\n", int(LOWORD(l)), int(HIWORD(l)));
         if (hwnd == surface && hwnd == renderer) {
+            if (clientNumber && (listPosition != l || !(listButtons & MK_LBUTTON))) std::puts("stale-left-down");
             listStart = l;
             listAnchored = false;
             listDragged = false;
@@ -250,10 +258,16 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     case WM_RBUTTONDOWN:
         if (hwnd == game) std::puts((w & MK_SHIFT) ? "right-shift" : "right");
         // 跟随测试在游戏进程中确认真实的右键按下和抬起，避免只检查浏览器开关状态。
-        if (hwnd == renderer && clientNumber && (w & MK_RBUTTON)) std::printf("right-down %d\n", clientNumber);
+        if (hwnd == renderer && clientNumber && (w & MK_RBUTTON)) {
+            if (listPosition != l || !(listButtons & MK_RBUTTON)) std::puts("stale-right-down");
+            else std::printf("right-down %d %d %d\n", clientNumber, int(LOWORD(l)), int(HIWORD(l)));
+        }
         return 0;
     case WM_RBUTTONUP:
-        if (hwnd == renderer && clientNumber && !(w & MK_RBUTTON)) std::printf("right-up %d\n", clientNumber);
+        if (hwnd == renderer && clientNumber && !(w & MK_RBUTTON)) {
+            if (listPosition != l || (listButtons & MK_RBUTTON)) std::puts("stale-right-up");
+            else std::printf("right-up %d %d %d\n", clientNumber, int(LOWORD(l)), int(HIWORD(l)));
+        }
         return 0;
     case WM_KEYDOWN:
     case WM_KEYUP:

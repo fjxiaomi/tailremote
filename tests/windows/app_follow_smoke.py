@@ -83,7 +83,9 @@ def check(build, mobile):
                 const r=document.querySelector('video').getBoundingClientRect(), s=Math.min(r.width/640,r.height/360);
                 return [r.left+r.width/2-320*s,r.top+r.height/2-180*s,s];
             })()""")
-            click_viewport(left+x*scale, top+y*scale)
+            point = left+x*scale, top+y*scale
+            click_viewport(*point)
+            return point
 
         def click_viewport(x, y):
             point = {'x':x, 'y':y}
@@ -107,11 +109,21 @@ def check(build, mobile):
                 canvas = None
             return canvas
 
-        def canvas_click(index):
+        def canvas_click(index, x=180, y=110, right=False):
+            """交替命中相距较远的点；分开核对游戏子窗收到的坐标与主机回执在浏览器上的投影。"""
             frame(index)
-            click(320, 180)
-            response = event(f'client-click {index} ').split()
-            assert abs(int(response[2])-180)<=2 and abs(int(response[3])-110)<=2, response
+            js("window.previousPoint=document.querySelector('.game-point')")
+            expected = click(140+x, 70+y)
+            for action in (('right-down', 'right-up') if right else ('client-click',)):
+                response = event(f'{action} {index} ').split()
+                assert abs(int(response[2])-x)<=2 and abs(int(response[3])-y)<=2, (response, x, y)
+            shown = wait_for(lambda: js("""(() => {
+                const p=document.querySelector('.game-point');
+                if (!p || p===window.previousPoint || getComputedStyle(p).pointerEvents!=='none') return null;
+                const r=p.getBoundingClientRect();
+                return [r.left+r.width/2, r.top+r.height/2];
+            })()"""), 2)
+            assert all(abs(a-b)<3 for a,b in zip(expected, shown)), (expected, shown)
 
         def toggle_right(enabled):
             """用真实点击切换，检查按钮在窄屏上没有被视频或其他控件遮住。"""
@@ -125,14 +137,18 @@ def check(build, mobile):
         frame(0)
         first = sidebar(35, 1)
         canvas_click(1)
-        toggle_right(True)
-        for x in (280, 340):
-            click(x, 180)
-            event('right-down 1')
-            event('right-up 1')
-        toggle_right(False)
+        # 客户区左上、右下、右上、左下，覆盖缩放、上下留黑及客户端内的非中心点。
+        for mode in ('game', 'list', 'direct'):
+            js(f"document.querySelector('#mode').value='{mode}';document.querySelector('#mode').dispatchEvent(new Event('change'))")
+            canvas_click(1, 62, 42)
+            canvas_click(1, 274, 165)
+            toggle_right(True)
+            canvas_click(1, 324, 30, right=True)
+            canvas_click(1, 27, 194, right=True)
+            toggle_right(False)
+        js("document.querySelector('#mode').value='game';document.querySelector('#mode').dispatchEvent(new Event('change'))")
         canvas_click(1)
-        print('PASS: 右键模式连续点击两次、关闭后恢复左键', '触屏' if mobile else '鼠标', flush=True)
+        print('PASS: 三种模式左右键远距离切换，游戏坐标和主机落点回执均正确', '触屏' if mobile else '鼠标', flush=True)
         # 按住旧客户端的按键再换窗，释放必须送给原目标，不能传给新目标。
         js("document.querySelector('video').dispatchEvent(new KeyboardEvent('keydown',{code:'KeyD',key:'d'}))")
         event('render-down')

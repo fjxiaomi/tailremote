@@ -296,8 +296,9 @@ int wmain(int argc, wchar_t** argv) {
             Control::command(list, "game-direct");
             pointer(2, 30);
             Sleep(100);
+            CHECK(PostMessageW(HWND(canvas), WM_APP + 9, 0, 0) && line() == "held");
             pointer(3, 30);
-            CHECK(line() == "render-scroll");
+            CHECK(line() == "render-click 180 30");
             Control::command(list, "game-tap");
             for (int y : {30, 70, 110, 150, 190, 30}) {
                 pointer(2, y);
@@ -312,8 +313,9 @@ int wmain(int argc, wchar_t** argv) {
             CHECK(line() == "render-scroll");
             pointer(2, 110);
             Sleep(650);
+            CHECK(PostMessageW(HWND(canvas), WM_APP + 9, 0, 0) && line() == "held");
             pointer(3, 110);
-            CHECK(line() == "render-scroll");
+            CHECK(line() == "render-click 180 110");
 
             // 模拟旧版 SDL 的离开偏移。长时间停留在行内也不能提前按下，抬起位置始终取起点。
             CHECK(PostMessageW(HWND(canvas), WM_APP + 7, 1, 0));

@@ -18,15 +18,19 @@ public:
     // 调用方先释放上一模式的按键。仅影响已获授权的托管游戏，不切换目标。
     void setGameMode(GameMode mode);
     static void receive(void* context, UINT count, const INPUT* events);
+    // 仅读取已投递到游戏窗口的落点，使用视频内比例坐标，不包含桌面位置或本机鼠标信息。
+    std::optional<POINT> takeGamePoint();
 private:
-    // 仅托管 SDL 左键需要区分点选和拖动。尚未确认的按下不计入 buttons_，取消时不能补发点击。
+    // 托管 SDL 的左右键都需区分点选和拖动。尚未确认的按下不计入 buttons_，取消时不能补发点击。
     struct GamePress {
         POINT client;
         RECT area;
+        WORD button; // MK_LBUTTON 或 MK_RBUTTON，按下和释放必须成对投递。
         WORD modifiers;
         std::chrono::steady_clock::time_point deadline;
     };
     void waitForHold(std::stop_token stop);
+    void rememberGamePoint(POINT client);
     void syncClient();
     void cancelGamePress();
     bool commitGamePress(bool tap);
@@ -48,6 +52,7 @@ private:
     POINT point_{}; // 以视频外框为基准的无符号 16 位比例坐标，不是系统绝对坐标。
     HWND focused_ = nullptr;
     HWND drag_ = nullptr;
+    std::optional<POINT> gamePoint_; // 只保留本次松手的回执，由数据通道线程取走后清空。
     LPARAM lastGamePoint_ = 0; // 原游戏内最后一次有效的客户区坐标，仅供切换时释放。
     WORD buttons_ = 0;
     // 系统不会把投递的按下消息自动合成为双击，只能在当前会话及同一控件内配对。

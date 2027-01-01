@@ -12,17 +12,21 @@ struct ListProbe {
     int down = 0, up = 0;
     bool moved = false;
     int x = 0, y = 0;
+    int upX = 0, upY = 0;
+    Uint8 button = SDL_BUTTON_LEFT;
 
     void record(const SDL_Event& event) {
-        if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT) {
+        if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == button) {
             ++down;
             x = event.button.x;
             y = event.button.y;
         } else if (event.type == SDL_MOUSEMOTION && down > up) {
             moved |= std::abs(event.motion.x - x) > 5 || std::abs(event.motion.y - y) > 5;
-        } else if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT) {
+        } else if (event.type == SDL_MOUSEBUTTONUP && event.button.button == button) {
             ++up;
-            moved |= event.button.x != x || event.button.y != y;
+            upX = event.button.x;
+            upY = event.button.y;
+            moved |= upX != x || upY != y;
         }
     }
 };
@@ -48,6 +52,37 @@ bool sendButton(HWND hwnd, bool down, int y) {
     const LPARAM point = MAKELPARAM(180, y);
     return PostMessageW(hwnd, WM_MOUSEMOVE, down ? 0 : MK_LBUTTON, point) &&
            PostMessageW(hwnd, down ? WM_LBUTTONDOWN : WM_LBUTTONUP, down ? MK_LBUTTON : 0, point);
+}
+
+// 用一次完整的事件分派制造定位与按键之间的离开。此处不启用游戏端的离开过滤，
+// 只核对 SDL 按钮事件坐标，不把成功投递等同于游戏逻辑采纳或持续按住的位置不变。
+int checkButtonCoordinates(HWND hwnd, tailremote::RemotePointer& pointer) {
+    constexpr POINT points[] = {{62, 42}, {274, 165}, {324, 30}, {27, 194}, {274, 165}};
+    for (bool combined : {false, true}) {
+        int correct = 0;
+        for (bool right : {false, true}) {
+            for (auto point : points) {
+                ListProbe list;
+                list.button = right ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
+                const WPARAM mask = right ? MK_RBUTTON : MK_LBUTTON;
+                const LPARAM location = MAKELPARAM(point.x, point.y);
+                for (bool down : {true, false}) {
+                    const UINT message = right ? (down ? WM_RBUTTONDOWN : WM_RBUTTONUP)
+                                               : (down ? WM_LBUTTONDOWN : WM_LBUTTONUP);
+                    CHECK(PostMessageW(hwnd, WM_MOUSEMOVE, down == combined ? mask : 0, location));
+                    pump(pointer, list, 18);
+                    CHECK(PostMessageW(hwnd, message, down ? mask : 0, location));
+                    pump(pointer, list, 18);
+                }
+                CHECK(list.down == 1 && list.up == 1);
+                correct += list.x == point.x && list.y == point.y;
+                correct += list.upX == point.x && list.upY == point.y;
+            }
+        }
+        std::printf("%s：左右键按下与抬起坐标匹配 %d/20\n", combined ? "同一消息同步键位" : "分步更新键位", correct);
+        CHECK(correct == (combined ? 20 : 0));
+    }
+    return 0;
 }
 
 int run() {
@@ -116,6 +151,7 @@ int run() {
             CHECK(scrolls == 5 && correctHeld == 0);
         }
     }
+    if (legacy) CHECK(checkButtonCoordinates(hwnd, pointer) == 0);
     CHECK(GetForegroundWindow() == before);
     SDL_DestroyWindow(window);
     return 0;

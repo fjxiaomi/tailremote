@@ -76,6 +76,13 @@ video, #presentation {
 }
 /* 手机兼容层与原视频共用同一显示区域，触控始终由下面的视频接收。 */
 #presentation { pointer-events: none }
+/* 空心圆表示主机实际投递点，始终让触摸和点击穿过。 */
+.game-point {
+  position: absolute; z-index: 1; pointer-events: none; width: 22px; height: 22px;
+  border: 2px solid #56ffe3; border-radius: 50%; box-shadow: 0 0 0 1px #082932ad, inset 0 0 0 1px #082932ad;
+  transform: translate(-50%, -50%); animation: point-fade .65s ease-out both;
+}
+@keyframes point-fade { 0%, 48% { opacity: 1 } 100% { opacity: 0 } }
 #stage #resume { grid-area: 1 / 1; place-self: center; z-index: 1; padding: 12px 24px; background: var(--accent) }
 nav { grid-area: 2 / 1 }
 nav, #composer {
