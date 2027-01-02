@@ -10,6 +10,7 @@ namespace {
 // 只传递定长数据，不传递进程内指针、明文授权码、TLS 私钥或浏览器会话。
 struct Grant {
     WindowTarget::Binding binding;
+    WindowAccess access{}; // 逐项传递原授权，工作进程不能在断开后自行猜测会话类型。
     char alias[49]{};
     char salt[33]{};
     char verifier[65]{};
@@ -46,7 +47,7 @@ struct ShareWorker::Page {
     char ip[INET_ADDRSTRLEN]{};
     int port{};
     unsigned count{};
-    Grant grants[16];
+    Grant grants[maxShares];
     std::atomic_bool stop{false};
     ServerStatus status;
 };
@@ -75,6 +76,7 @@ std::unique_ptr<ShareWorker> ShareWorker::start(const AppServer& server, const s
     for (const auto& share : server.shares_) {
         auto& grant = page.grants[page.count++];
         grant.binding = share->target_->binding();
+        grant.access = share->access_;
         strcpy_s(grant.alias, share->id().c_str());
         if (share->credential_.token.size() != 32 || share->credential_.customCodeHash.size() != 64) return {};
         strcpy_s(grant.salt, share->credential_.token.c_str());
@@ -135,7 +137,8 @@ int ShareWorker::run(HANDLE mapping) {
         auto& grant = page->grants[i];
         if (grant.alias[sizeof(grant.alias)-1] || strnlen(grant.salt, sizeof(grant.salt)) != 32 ||
             strnlen(grant.verifier, sizeof(grant.verifier)) != 64) return 2;
-        auto share = std::make_unique<Share>(grant.alias, WindowTarget::borrow(grant.binding));
+        auto share = std::make_unique<Share>(grant.alias, WindowTarget::borrow(grant.binding), grant.access);
+        share->activity_ = &page->status.activity[i];
         share->credential_.token = grant.salt;
         share->credential_.customCodeHash = grant.verifier;
         SecureZeroMemory(&grant, sizeof(grant));
@@ -156,6 +159,16 @@ void ShareWorker::stop() {
 
 const char* ShareWorker::fingerprint() const {
     return page_->status.ready.load(std::memory_order_acquire) ? page_->status.fingerprint : nullptr;
+}
+
+bool ShareWorker::controlled(size_t row) const {
+    if (stopping() || row >= page_->count || WaitForSingleObject(process_, 0) != WAIT_TIMEOUT) return false;
+    const auto sample = page_->status.activity[row].read();
+    return sample && sample->live(GetTickCount64());
+}
+
+LocalActivity* ShareWorker::activity(size_t row) {
+    return !stopping() && row < page_->count ? &page_->status.activity[row] : nullptr;
 }
 
 bool ShareWorker::finished(std::string& error) {

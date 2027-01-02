@@ -34,7 +34,34 @@ MOCK_STATUS: dict[str, Any] = {
 }
 
 
+def _check_browser_test_environment() -> None:
+    """Windows 上只允许明确指定的隔离测试环境创建临时浏览器配置，不能仅凭浏览器路径放行。"""
+    if platform.system() == "Windows" and os.environ.get("TAILREMOTE_ISOLATED_BROWSER_TESTS") != "1":
+        raise SystemExit(
+            "已停止浏览器测试：Windows 下反复启动临时 Chrome/Edge 配置可能锁定登录账户。"
+            "仅在隔离测试环境中显式设置 TAILREMOTE_ISOLATED_BROWSER_TESTS=1。"
+        )
+
+
+def _browser_extra_flags(extra_flags: list[str] | None) -> list[str]:
+    """仅修改测试进程的参数，保留其他功能开关，不写入用户的浏览器配置。"""
+    if platform.system() != "Windows":
+        return list(extra_flags or ())
+    # Chromium 问题 541310282：新配置中的这两项自动填充功能可能触发 Windows 空密码检测。
+    # 同名开关可能相互覆盖，故把调用方传入的禁用项与防护项合并成一个参数。
+    disabled = ["AutofillAiWalletPrivatePasses", "AutofillAmbientAutofill"]
+    flags = []
+    for flag in extra_flags or ():
+        if flag.startswith("--disable-features="):
+            disabled.extend(name for name in flag.split("=", 1)[1].split(",") if name)
+        else:
+            flags.append(flag)
+    flags.append("--disable-features=" + ",".join(dict.fromkeys(disabled)))
+    return flags
+
+
 def find_chrome(explicit: str | None = None) -> str:
+    _check_browser_test_environment()
     candidates: list[str] = []
     if explicit:
         candidates.append(explicit)
@@ -91,6 +118,8 @@ def launch_chrome(
     extra_flags: list[str] | None = None,
     startup_timeout: float = 30.0,
 ) -> tuple[subprocess.Popen[bytes], str]:
+    # 直接传入可执行文件路径时也要检查，且必须早于打开日志或创建进程。
+    _check_browser_test_environment()
     flags = [
         chrome_path,
         *([] if headed else ["--headless=new"]),
@@ -102,8 +131,7 @@ def launch_chrome(
         "--lang=en-US",
         "--window-size=1280,900",
     ]
-    if extra_flags:
-        flags.extend(extra_flags)
+    flags.extend(_browser_extra_flags(extra_flags))
     if not headed and platform.system() == "Linux":
         flags.extend(["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"])
     flags.append("about:blank")

@@ -28,20 +28,70 @@
         加密连接，仅共享指定应用窗口
       </div>
     </form>
+    <section id="recovery" aria-labelledby="recoveryTitle" hidden>
+      <div class="brand">TailRemote Apps</div>
+      <h1 id="recoveryTitle">暂时无法控制 <bdi id="recoveryApp"></bdi></h1>
+      <p id="recoveryReason" role="status"></p>
+      <div class="recoveryGuide">
+        <strong>在 TailRemote Apps 中恢复连接</strong>
+        <p id="recoveryService"></p>
+        <p>此检查版尚不能远程解锁 Windows。请勿在应用授权码栏输入 Windows 密码。</p>
+      </div>
+      <button type="button" id="deviceProof" hidden>核验机主页面</button>
+      <p id="deviceResult" role="status" hidden></p>
+      <button type="button" id="retryApp">重新连接应用</button>
+      <button type="button" id="cancelRecovery">取消</button>
+    </section>
+    <dialog id="takeover" aria-labelledby="takeoverTitle" aria-describedby="takeoverMessage">
+      <form method="dialog">
+        <h2 id="takeoverTitle">是否接管 <bdi id="takeoverApp"></bdi>？</h2>
+        <p id="takeoverMessage"></p>
+        <div class="actions">
+          <button value="cancel" autofocus>取消</button>
+          <button value="confirm">断开并接管</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="deviceDialog" aria-labelledby="deviceTitle" aria-describedby="deviceNote">
+      <div class="brand">TailRemote Apps</div>
+      <h2 id="deviceTitle">配对机主手机</h2>
+      <output id="deviceTag" hidden></output>
+      <p id="deviceNote" role="status"></p>
+      <div class="actions">
+        <button type="button" id="deviceBack" autofocus>取消</button>
+        <button type="button" id="deviceAccept">显示核对码</button>
+      </div>
+    </dialog>
     <section id="stage" hidden>
       <video id="screen" muted playsinline webkit-playsinline autoplay tabindex="0" aria-label="远程应用"></video>
       <canvas id="presentation" hidden aria-hidden="true"></canvas>
+      <div id="rateDetail" hidden>正在采样主机帧率…</div>
+      <div id="windowRestore" role="status" hidden>正在还原应用，等待新画面…</div>
       <button id="resume" hidden>点击继续播放</button>
-      <nav>
-        <strong id="name"></strong>
+      <nav id="toolbar">
+        <div id="connection">
+          <strong id="name"></strong>
+          <div id="stats" role="group" aria-label="本次连接统计">
+            <button type="button" id="fpsToggle" aria-controls="rateDetail" aria-expanded="false" title="查看采集、编码和解码帧率"><b id="fps">—</b> FPS</button>
+            <span title="当前接收速度"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v11m-5-5 5 5 5-5"/></svg><b id="speed">—</b></span>
+            <span title="本次连接累计收发流量（估算）">流量 <b id="traffic">—</b></span>
+          </div>
+        </div>
         <select id="mode" aria-label="输入模式"><option value="app">应用输入</option><option value="game">游戏按键</option></select>
         <button id="refresh" aria-label="刷新画面" title="刷新画面"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button>
         <button id="write">文字</button>
         <button type="button" id="rightMode" role="switch" aria-checked="false" aria-label="右键模式" title="将画面内的轻触或左键点击改为右键点击">
           <span>右键<span class="modeSuffix">模式</span></span><span class="track" aria-hidden="true"></span>
         </button>
+        <button type="button" id="pageFull" aria-label="网页内全屏" aria-controls="toolbar" title="网页内全屏（收起状态栏）">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="M3 8h18m-13 4 4 4 4-4"/></svg>
+          <span>网页内全屏</span>
+        </button>
         <button id="full">全屏</button><button id="quit">断开</button>
       </nav>
+      <button type="button" id="showToolbar" hidden aria-label="展开状态栏" aria-controls="toolbar" title="展开状态栏">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 15 7-7 7 7"/></svg>
+      </button>
       <form id="composer" hidden><input placeholder="发送文字到当前控件" autocomplete="off" maxlength="1024" aria-label="远程文字"><button>发送</button><button type="button" id="cancel">取消</button></form>
     </section>
   </main>

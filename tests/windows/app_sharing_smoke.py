@@ -1,4 +1,4 @@
-"""在已登录、未锁屏的 Windows 桌面用两个浏览器页面验证独立画面和真实输入。"""
+"""在已登录、未锁屏的 Windows 桌面用多个浏览器页面验证独立画面、控制权交接和真实输入。"""
 from __future__ import annotations
 
 import contextlib
@@ -61,6 +61,63 @@ def desktop_state():
     return foreground, point.x, point.y
 
 
+def tap(cdp, session, x, y):
+    """由浏览器在屏幕坐标处派发一次轻触，不能用元素的 click() 绕过遮挡。"""
+    cdp.call('Input.dispatchTouchEvent', {'type':'touchStart', 'touchPoints':[{'x':x,'y':y}]}, session)
+    time.sleep(.09)
+    cdp.call('Input.dispatchTouchEvent', {'type':'touchEnd', 'touchPoints':[]}, session)
+
+
+def check_touch_layout(cdp, js, session):
+    """按平板横屏和手机竖屏检查视频、画布与工具栏，再恢复原来的手机尺寸供坐标测试。"""
+    def tap_control(selector):
+        x, y = js(f"""(() => {{
+            const r = document.querySelector('{selector}').getBoundingClientRect();
+            return [r.left + r.width / 2, r.top + r.height / 2];
+        }})()""")
+        tap(cdp, session, x, y)
+
+    for width, height in [(1440, 944), (390, 844)]:
+        cdp.call('Emulation.setDeviceMetricsOverride', {
+            'width': width, 'height': height, 'deviceScaleFactor': 2, 'mobile': True,
+        }, session)
+        wait_for(lambda: js('[innerWidth, innerHeight]') == [width, height])
+        # 画布不接收事件，即便工具栏可见，也要检查下层视频是否占用了按钮的触控区。
+        assert js("""(() => {
+            const nav = document.querySelector('nav');
+            const bar = nav.getBoundingClientRect();
+            const fits = ['#screen', '#presentation'].every(selector => {
+                const r = document.querySelector(selector).getBoundingClientRect();
+                return r.top === 0 && r.left === 0 && r.width === bar.width && r.bottom === bar.top;
+            });
+            const stats = document.querySelector('#stats').getBoundingClientRect();
+            const name = document.querySelector('#name').getBoundingClientRect();
+            const mode = document.querySelector('#mode').getBoundingClientRect();
+            const visible = name.width > 0 && name.right <= stats.left && stats.right <= innerWidth &&
+                (stats.right <= mode.left || stats.bottom <= mode.top);
+            return fits && visible && bar.bottom <= innerHeight && [...nav.querySelectorAll('select, button')].every(el => {
+                const r = el.getBoundingClientRect();
+                return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+            });
+        })()"""), (width, height)
+        for selector, hidden in [('#write', False), ('#cancel', True)]:
+            tap_control(selector)
+            wait_for(lambda: js('document.querySelector("#composer").hidden') == hidden, 3)
+        # 网页内全屏不调用浏览器全屏接口，视频触控区和显示画布需同步填满视口。
+        original = js('document.querySelector("#screen").getBoundingClientRect().height')
+        tap_control('#pageFull')
+        wait_for(lambda: js('document.querySelector("#toolbar").hidden'), 3)
+        assert js("""!document.fullscreenElement && document.activeElement.matches('#screen') &&
+            ['#screen', '#presentation'].every(selector => {
+                const r = document.querySelector(selector).getBoundingClientRect();
+                return r.top === 0 && r.left === 0 && r.width === innerWidth && r.height === innerHeight;
+            })"""), (width, height)
+        tap_control('#showToolbar')
+        wait_for(lambda: js('document.querySelector("#showToolbar").hidden'), 3)
+        assert js('document.querySelector("#screen").getBoundingClientRect().height') == original
+    print('PASS: 横竖屏画面与触控区对齐，底栏可收起和恢复，所有控件均可命中', flush=True)
+
+
 def check_embedded(cdp, js, session, event, mobile, hosted=None):
     """对独立渲染层验证真实画面持续变化、坐标还原及输入路由，不能把解码帧数当动画。"""
     wait_for(lambda: js('document.querySelector("#mode").value === "game"'))
@@ -69,9 +126,19 @@ def check_embedded(cdp, js, session, event, mobile, hosted=None):
         assert js("!!document.querySelector('#mode option[value=direct]')")
     else:
         assert not js("!!document.querySelector('#mode option[value=direct]')")
+    # 等待真实解码和第二次采样，不能把占位符或浏览器自身刷新率当作会话统计。
+    def read_stats():
+        return js("""['fps','speed','traffic'].map(id => document.getElementById(id).textContent)""")
+    def stats_ready():
+        fps, speed, traffic = read_stats()
+        return fps.isdigit() and int(fps) > 0 and speed.endswith('B/s') and traffic.endswith('B')
+    wait_for(stats_ready, 6)
+    fps, speed, traffic = read_stats()
+    assert float(speed.split()[0]) > 0 and float(traffic.split()[0]) > 0, (fps, speed, traffic)
     if mobile:
         wait_for(lambda: js('!document.querySelector("#presentation").hidden'))
         assert js('document.documentElement.scrollWidth <= innerWidth')
+        check_touch_layout(cdp, js, session)
     # 直接读正在显示的图层，连续观察超过六秒，包括一次手动重建 WGC 帧池。
     def color():
         return js('''(() => {
@@ -96,6 +163,8 @@ def check_embedded(cdp, js, session, event, mobile, hosted=None):
         print('PASS: 屏幕颜色切换次数', changes, flush=True)
         if period == 0:
             js('document.querySelector("#refresh").click()')
+    assert read_stats()[2] != traffic, '画面刷新后本次流量没有更新'
+    print('PASS: 实时帧率、接收速度和本次累计流量', read_stats(), flush=True)
     def click(fx, fy, prefix, expected_x, expected_y):
         # 用实际视频矩形换算，触屏竖屏下存在大量上下留白，不能直接拿浏览器宽高定位。
         left, top, width, height = js("""(() => {
@@ -106,9 +175,7 @@ def check_embedded(cdp, js, session, event, mobile, hosted=None):
         })()""")
         x, y = left + width*fx, top + height*fy
         if mobile:
-            cdp.call('Input.dispatchTouchEvent', {'type':'touchStart', 'touchPoints':[{'x':x,'y':y}]},session)
-            time.sleep(.09)
-            cdp.call('Input.dispatchTouchEvent', {'type':'touchEnd', 'touchPoints':[]},session)
+            tap(cdp, session, x, y)
         else:
             cdp.call('Input.dispatchMouseEvent', {'type':'mouseMoved','x':x,'y':y},session)
             time.sleep(.06)
@@ -243,6 +310,9 @@ def check_iced(cdp, js, session, hwnd, event, mobile):
 
 
 def test_apps(build):
+    # 纯授权回归无需浏览器。实际画面测试须在启动夹具和监听端口之前检查环境。
+    auth_only = '--auth-only' in sys.argv
+    chrome_path = None if auth_only else find_chrome()
     with contextlib.ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
         workbench = '--workbench' in sys.argv
@@ -313,19 +383,39 @@ def test_apps(build):
                 data = response.read()
                 assert all(secret.encode() not in data for secret in codes)
                 assert 'Set-Cookie' not in response.headers
-                return response.status
+                if response.status in (400, 403, 404, 429):
+                    assert 'X-App-Recovery' not in response.headers
+                # 未在本机明确配对时，正确应用授权也不能取得设备挑战。
+                assert 'X-App-Device-Check' not in response.headers
+                if response.status == 429:
+                    assert 1 <= int(response.getheader('Retry-After', '0')) <= 60
+                    assert 'X-App-Window-State' not in response.headers
+                if response.status == 423:
+                    assert response.getheader('X-App-Recovery') in ('locked', 'disconnected', 'unknown')
+                assert bool(response.getheader('X-App-Takeover')) == (response.status == 409)
+                return response
         request('/app/game/offer', 403)
         request('/app/editor/offer', 403, code=codes[1])
         request('/app/unknown/offer', 403)
+        # 授权码、无效租约和未绑定别名都不能直接发起机主设备配对。
+        request('/app/editor/device', 403, headers={'X-App-Lease':codes[0]})
+        request('/app/unknown/device', 403)
+        request('/owner-device.js', 200, method='GET')
         request('/app/editor/offer', 403, headers={'Origin':'https://invalid.test'})
         request('/app/editor', 403, method='GET', secure=False)
         for path in ('/api/offer','/api/clipboard','/api/files/upload','/api/displays','/api/sessions/x/display'):
             request(path, 404)
         print('PASS: TLS、跨应用授权、来源和桌面接口限制', flush=True)
-        if '--auth-only' in sys.argv:
+        if auth_only:
             # 仅验证真实 HTTPS 端口的授权边界，不发送有效 SDP、不启动采集。已锁屏必须拒绝会话。
             # 解锁后的正确凭据应通过授权并在解析无效 SDP 时失败，而不是误报密码错误。
-            expected = request('/app/editor/offer', (400, 423))
+            # 即使窗口最小化，授权失败或 SDP 无效的请求都不能改变本机窗口状态。
+            hwnd = wintypes.HWND(int(editor))
+            ctypes.windll.user32.ShowWindow(hwnd, 7)
+            assert ctypes.windll.user32.IsIconic(hwnd)
+            request('/app/editor/offer', 403, code=codes[1])
+            expected = request('/app/editor/offer', (400, 423)).status
+            assert ctypes.windll.user32.IsIconic(hwnd)
             request('/app/game/offer', expected, code=codes[1])
             for _ in range(8):
                 request('/app/editor/offer', 403, code=codes[1])
@@ -334,13 +424,13 @@ def test_apps(build):
             request('/app/game/session', 403, 'DELETE', headers={'X-App-Lease':'wrong'})
             print(f'PASS: 各应用独立授权、失败限速及无会话时拒绝撤销，协商返回 {expected}', flush=True)
             return
-        chrome, endpoint = launch_chrome(find_chrome(), tmp, extra_flags=[
+        chrome, endpoint = launch_chrome(chrome_path, tmp, extra_flags=[
             '--ignore-certificate-errors-spki-list='+pin, '--disable-background-timer-throttling',
             '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'])
         stack.callback(stop, chrome)
         cdp = CDPClient(endpoint)
         stack.callback(cdp.close)
-        def launch(url, code, size=(640, 360)):
+        def open_viewer(url):
             target = cdp.call('Target.createTarget', {'url':'about:blank'})['targetId']
             session = cdp.call('Target.attachToTarget', {'targetId':target,'flatten':True})['sessionId']
             cdp.call('Page.enable', session_id=session)
@@ -351,7 +441,12 @@ def test_apps(build):
             def js(expression):
                 return cdp.evaluate(expression, session, user_gesture=True)
             wait_for(lambda: js('document.readyState === "complete" && !!document.querySelector("#join")'))
+            return js, session
+
+        def login(js, code):
             js(f'document.querySelector("#code").value={json.dumps(code)}; document.querySelector("#join").click()')
+
+        def wait_frame(js, size):
             def frame():
                 info = js('''[document.querySelector('#status').textContent,document.querySelector('#stage').hidden,
                     document.querySelector('video').videoWidth,document.querySelector('video').videoHeight]''')
@@ -364,7 +459,42 @@ def test_apps(build):
                 assert tuple(actual) == size, (actual, size)
             elif mobile and not iced:
                 assert 0 < actual[0] <= 960 and 0 < actual[1] <= 540, actual
+
+        def launch(url, code, size=(640, 360)):
+            js, session = open_viewer(url)
+            login(js, code)
+            wait_frame(js, size)
             return js, session
+
+        def prompt(js):
+            """用正确授权码等待占用提示，默认焦点必须是取消，避免按回车误断线。"""
+            login(js, codes[1])
+            wait_for(lambda: js('document.querySelector("#takeover").open'))
+            assert js('document.activeElement.matches("#takeover [value=cancel]")')
+            assert js('document.querySelector("#takeoverApp").textContent') == 'game'
+
+        def take_over(old_js, size, hold_key=False):
+            """在新页面确认接管，随后由现有画面和输入检查验证新连接确实可用。"""
+            js, sid = open_viewer(urls[1])
+            prompt(js)
+            if hold_key:
+                # 新页面已获取焦点，此时让旧页面发出按下，避免切换标签时的失焦先释放按键。
+                old_js('document.querySelector("video").dispatchEvent(new KeyboardEvent("keydown",{code:"KeyD",key:"d"}))')
+                event('start ')
+            if mobile:
+                x, y = js("""(() => {
+                    const r = document.querySelector('#takeover [value=confirm]').getBoundingClientRect();
+                    return [r.left + r.width/2, r.top + r.height/2];
+                })()""")
+                tap(cdp, sid, x, y)
+            else:
+                js('document.querySelector("#takeover [value=confirm]").click()')
+            if hold_key:
+                event('stop ')
+            wait_frame(js, size)
+            wait_for(lambda: old_js('document.querySelector("#stage").hidden && !document.querySelector("#join").disabled'))
+            return js, sid
+
         if iced:
             js, sid = launch(urls[1], codes[1], None)
             check_iced(cdp, js, sid, hwnd, iced_event, mobile)
@@ -375,14 +505,16 @@ def test_apps(build):
         if embedded or workbench:
             js, sid = launch(urls[1], codes[1], (1662, 952) if hosted else None)
             if hosted:
-                print('PASS: 浏览器实际解码 1662×952 工作台画面', flush=True)
+                js, sid = take_over(js, (1662, 952))
+                print('PASS: 接管后浏览器实际解码 1662×952 工作台画面', flush=True)
             check_embedded(cdp, js, sid, event, mobile, hosted)
             if hosted:
                 # 允许清理线程结束正在关闭的旧会话，但绝不能再协商到新窗口。
-                wait_for(lambda: request('/app/game/offer', (409, 410, 429), code=codes[1]) == 410, 5)
+                wait_for(lambda: request('/app/game/offer', (409, 410, 429), code=codes[1]).status == 410, 5)
                 request('/app/editor/offer', 400)
                 print('PASS: 关闭游戏使组合授权失效，不影响另一个共享', flush=True)
             js('document.querySelector("#quit").click()')
+            assert js("[...document.querySelectorAll('#stats b')].every(el => el.textContent === '—')")
             with contextlib.suppress(Exception):
                 cdp.call('Browser.close', timeout=2)
             return
@@ -392,8 +524,13 @@ def test_apps(build):
             c.drawImage(document.querySelector('video'),0,0); return [...c.getImageData(32,32,1,1).data]; })()'''
         green, blue = edit_js(pixel), game_js(pixel)
         assert green[1] > 100 and green[2] < 130 and blue[2] > 140 and blue[1] < 100, (green,blue)
-        request('/app/game/offer', 409, code=codes[1])
-        request('/app/game/session', 403, 'DELETE', headers={'X-App-Lease':'wrong'})
+        # 接管标识不能代替授权码、撤销租约或跨应用使用。无效协商不能踢掉现有控制者。
+        token = request('/app/game/offer', 409, code=codes[1]).getheader('X-App-Takeover')
+        takeover = {'X-App-Takeover': token}
+        request('/app/game/session', 403, 'DELETE', headers={'X-App-Lease': token})
+        request('/app/game/offer', 403, headers=takeover)
+        request('/app/editor/offer', 409, headers=takeover)
+        request('/app/game/offer', 400, code=codes[1], headers=takeover)
         print('PASS: 同时解码两个不同的 WGC 窗口，遮挡不串画面，控制权独占', flush=True)
         if extra:
             sdl_js, sdl_sid = launch(urls[2], codes[2])
@@ -465,6 +602,22 @@ def test_apps(build):
             assert before == after, (before, after)
         assert state == 'stable' and int(samples) >= 5, (state, samples)
         print(f'PASS: 窗口线程连续观测 {samples} 次，本地焦点及光标位置未变', flush=True)
+        # 两个页面同时请求接管：取消不打断原操作，迟到的确认也不能撤销刚建立的新连接。
+        pending, pending_sid = open_viewer(urls[1])
+        prompt(pending)
+        pending('document.querySelector("#takeover [value=cancel]").click()')
+        wait_for(lambda: pending('!document.querySelector("#join").disabled'))
+        assert not game_js('document.querySelector("#stage").hidden')
+        prompt(pending)
+        game_js, game_sid = take_over(game_js, (640, 360), hold_key=True)
+        cdp.call('Page.bringToFront', session_id=pending_sid)
+        pending('document.querySelector("#takeover [value=confirm]").click()')
+        wait_for(lambda: pending('document.querySelector("#takeover").open && document.querySelector("#takeoverMessage").textContent.includes("更换")'))
+        pending('document.querySelector("#takeover [value=cancel]").click()')
+        wait_for(lambda: pending('!document.querySelector("#join").disabled'))
+        cdp.call('Page.bringToFront', session_id=game_sid)
+        assert edit_js(pixel)[1] > 100 and game_js(pixel)[2] > 140
+        print('PASS: 取消保留原连接、确认接管释放旧按键、迟到确认需重新询问，其他应用不受影响', flush=True)
         assert ctypes.windll.user32.SetWindowPos(int(game), 0, 100, 150, 800, 480, 0x14)
         wait_for(lambda: game_js('document.querySelector("video").videoWidth===800'))
         click(game_js, game_sid)

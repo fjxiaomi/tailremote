@@ -185,6 +185,10 @@ void openTestMenu(POINT point) {
 
 LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
+    case WM_APP + 10:
+        // 只改变本测试窗口的捕获许可，验证离屏绘制不会绕过窗口设定的保护。
+        std::puts(SetWindowDisplayAffinity(hwnd, w ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE) ? "affinity-ok" : "affinity-error");
+        return 0;
     case WM_APP + 1:
         observer.begin();
         std::puts("observing");

@@ -26,18 +26,43 @@ user.IsWindowEnabled.argtypes = [w.HWND]
 user.IsWindowVisible.argtypes = [w.HWND]
 user.GetWindowRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
 user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
-WINDOWS, REFRESH, ALIAS, CODE, ADD, SHARES, REMOVE, ADDRESS, PORT, TOGGLE, LINK, COPY, NOTICE, PIN, OPEN_ADMIN = range(1001, 1016)
+WINDOWS, REFRESH, ALIAS, CODE, ADD, SHARES, REMOVE, ADDRESS, PORT, TOGGLE, LINK, COPY, NOTICE, PIN, OPEN_ADMIN, ALLOW_LOCKED = range(1001, 1017)
 
 
-def hold_game_key(stack, link, pin, code, event):
-    """在回环地址打开真实 WebRTC 会话，保持画面和按键，不能先让浏览器主动断开。"""
+def session_locked():
+    """独立读取 WTSINFOEX 第一级前缀，只有确实锁定时才走权限拒绝用例。"""
+    class SessionPrefix(c.Structure):
+        # 第一级联合体包含 LARGE_INTEGER，Windows 下按 8 字节对齐。
+        _fields_ = [('level', w.DWORD), ('padding', w.DWORD), ('session', w.DWORD),
+                    ('connection', c.c_int), ('flags', w.LONG)]
+
+    api = c.windll.wtsapi32
+    buf = c.c_void_p()
+    size = w.DWORD()
+    assert api.WTSQuerySessionInformationW(None, -1, 25, c.byref(buf), c.byref(size))
+    try:
+        assert size.value >= c.sizeof(SessionPrefix)
+        info = SessionPrefix.from_address(buf.value)
+        assert info.level == 1 and info.session and info.flags in (0, 1)
+        return info.flags == 0
+    finally:
+        api.WTSFreeMemory(buf)
+
+
+def start_test_browser(stack, chrome_path, pin):
+    """两轮启停复用同一个隔离浏览器，避免为同一测试反复初始化临时配置。"""
     profile = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
     fingerprint = pin.replace('-', '+').replace('_', '/') + '='
-    chrome, endpoint = launch_chrome(find_chrome(), profile,
+    chrome, endpoint = launch_chrome(chrome_path, profile,
         extra_flags=['--ignore-certificate-errors-spki-list=' + fingerprint])
     stack.callback(stop, chrome)
     cdp = CDPClient(endpoint)
     stack.callback(cdp.close)
+    return cdp
+
+
+def hold_game_key(cdp, link, code, event):
+    """每轮使用独立页面，保持画面和按键，不能先让浏览器主动断开。"""
     target = cdp.call('Target.createTarget', {'url': 'about:blank'})['targetId']
     session = cdp.call('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
     cdp.call('Page.navigate', {'url': link}, session)
@@ -62,6 +87,7 @@ def hold_game_key(stack, link, pin, code, event):
 
 
 def launch_test(build, exe, live=False, stalled=False, follow=False):
+    chrome_path = find_chrome() if live else None
     with contextlib.ExitStack() as stack:
         app = build / 'app-share-fixture.exe'
         if follow:
@@ -101,6 +127,10 @@ def launch_test(build, exe, live=False, stalled=False, follow=False):
 
         def send(index, message, param=0, arg=0):
             return user.SendMessageW(control(index), message, param, arg)
+
+        def control_icons():
+            # 读取自绘列表用于选择图标的行数据，不依赖显示器缩放或当前选中行。
+            return [send(SHARES, 0x0199, i) for i in range(send(SHARES, 0x018B))]  # LB_GETITEMDATA
 
         def read(index):
             buffer = c.create_unicode_buffer(512)
@@ -161,9 +191,35 @@ def launch_test(build, exe, live=False, stalled=False, follow=False):
         assert '127.0.0.1' in read(ADDRESS) and not user.IsWindowEnabled(control(TOGGLE))
         assert not read(LINK) and not read(PIN)
         check_state(False, False)
+        # 打开独立的本机检查器。无窗口、未启动、无控制时不得开始记录或触发任何系统操作。
+        assert bounds(1017).right < bounds(TOGGLE).left
+        press(1017)
+        check = wait_for(lambda: user.GetWindow(dialog, 6), 3)
+        assert check != dialog and user.GetWindow(check, 4) == dialog
+        assert user.GetDlgItem(check, 1020) and user.GetDlgItem(check, 1025)
+        assert not user.IsWindowEnabled(user.GetDlgItem(check, 1025))
+        prompt = c.create_unicode_buffer(256)
+        user.SendMessageW(user.GetDlgItem(check, 1020), 0x000D, len(prompt), c.addressof(prompt))
+        assert 'Apps 当前会话' in prompt.value and '物理控制台' in prompt.value, prompt.value
+        user.SendMessageW(user.GetDlgItem(check, 1026), 0x000D, len(prompt), c.addressof(prompt))
+        assert prompt.value.startswith('显示输出：') and '已遮挡' not in prompt.value, prompt.value
+        # 这里只查看本机状态，不触发安装、启动、卸载或 UAC 确认。
+        user.SendMessageW(user.GetDlgItem(check, 1027), 0x000D, len(prompt), c.addressof(prompt))
+        assert prompt.value.startswith('会话监护：'), prompt.value
+        assert user.GetDlgItem(check, 1028) and user.GetDlgItem(check, 1029)
+        user.SendMessageW(user.GetDlgItem(check, 1030), 0x000D, len(prompt), c.addressof(prompt))
+        assert '未配对' in prompt.value and all(not user.IsWindowEnabled(user.GetDlgItem(check, item))
+                                               for item in (1031, 1032)), prompt.value
+        if session_locked():
+            assert all(not user.IsWindowEnabled(user.GetDlgItem(check, item)) for item in (1028, 1029))
+        user.SendMessageW(check, 0x0010, 0, 0)
+        assert host.poll() is None and not user.IsWindowEnabled(control(TOGGLE))
+        print('PASS: 本机恢复检查只读状态与缺少前提时禁止开始')
         # 不依赖固定像素值，验证双栏相对位置及系统重设字体后的下拉框高度。
         assert bounds(ALIAS).right < bounds(CODE).left
         assert bounds(WINDOWS).bottom < bounds(ALIAS).top < bounds(ADD).top
+        assert bounds(ALLOW_LOCKED).right < bounds(ADD).left
+        assert not user.IsWindowEnabled(control(ALLOW_LOCKED)) and not send(ALLOW_LOCKED, 0x00F0)
         assert bounds(ADDRESS).right < bounds(PORT).left
         assert bounds(ADDRESS).top <= bounds(PORT).top < bounds(PORT).bottom <= bounds(ADDRESS).bottom
         assert bounds(TOGGLE).bottom < bounds(WINDOWS).top
@@ -181,13 +237,21 @@ def launch_test(build, exe, live=False, stalled=False, follow=False):
         press(REFRESH)
         choose('Editor')
         assert user.IsWindowEnabled(control(CODE)) and not user.IsWindowVisible(control(OPEN_ADMIN))
+        # 锁屏授权只属于当前选择，重新选窗后不得继承。
+        send(ALLOW_LOCKED, 0x00F5)
+        assert send(ALLOW_LOCKED, 0x00F0) == 1 and '锁屏' in read(NOTICE)
+        choose('Editor')
+        assert not send(ALLOW_LOCKED, 0x00F0)
         write(CODE, 'bad')
         press(ADD)
         assert '8' in read(NOTICE) and send(SHARES, 0x018B) == 0
         codes = [secrets.token_hex(12), secrets.token_hex(12)]
         user.ShowWindow(layer, 4)
+        locked = session_locked()
         for i, title in enumerate(['Editor', 'Game']):
             choose(title)
+            if i == 1:
+                send(ALLOW_LOCKED, 0x00F5)
             write(ALIAS, title.lower())
             write(CODE, codes[i])
             if i == 0:
@@ -201,11 +265,28 @@ def launch_test(build, exe, live=False, stalled=False, follow=False):
                 confirm_game(6, '跟随工作台客户端？')
             else:
                 confirm_game(7 if i == 0 else 6)  # 编辑器拒绝，游戏窗口确认。
+            if i == 1 and locked:
+                # 真实锁屏时不能为此夹具新增后台权限。先明确验证拒绝，再单独测试普通共享。
+                wait_for(lambda: '不能新增锁屏控制权限' in read(NOTICE), 3)
+                assert send(SHARES, 0x018B) == 1 and session_locked()
+                assert send(ALLOW_LOCKED, 0x00F0) == 1
+                send(ALLOW_LOCKED, 0x00F5)
+                assert not send(ALLOW_LOCKED, 0x00F0)
+                confirm_game(6, '跟随工作台客户端？' if follow else '同时共享托管游戏？')
+                print('PASS: 已锁屏时拒绝新增后台权限，重新确认普通共享')
+            # 模态框返回时父窗口会先恢复可用，校验值派生及列表更新可能尚未完成。
+            # 等待当前选择已清空且条目数准确后再读标签，避免在两次窗口消息之间抢读旧列表。
+            wait_for(lambda: send(SHARES, 0x018B) == i + 1 and not user.IsWindowEnabled(control(ALLOW_LOCKED)), 5)
             assert send(SHARES, 0x018B) == i + 1, read(NOTICE)
             label = c.create_unicode_buffer(600)
             assert send(SHARES, 0x0189, i, c.addressof(label)) > 0
             expected = '[跟随客户端]' if follow else '[含托管游戏]'
             assert (expected in label.value) == (i == 1)
+            # 锁屏与 RDP 断开后的范围应和用户实际勾选的文案一致，不得向默认项扩散。
+            rdp = 'RDP' in read(ALLOW_LOCKED)
+            assert ('[锁屏可控]' in label.value) == (i == 1 and not locked and not rdp)
+            assert ('[锁屏/RDP断开可控]' in label.value) == (i == 1 and not locked and rdp)
+            assert not send(ALLOW_LOCKED, 0x00F0)
         print('PASS: 托管游戏本机确认、取消、拒绝及组合共享标记')
         check_state(True, False)
         assert bounds(ADD).right < bounds(SHARES).left
@@ -233,10 +314,17 @@ def launch_test(build, exe, live=False, stalled=False, follow=False):
                 with contextlib.closing(conn):
                     conn.request('POST', f'/app/{name}/offer', json.dumps({'code':code,'sdp':'invalid'}),
                                  {'Content-Type':'application/json'})
-                    assert conn.getresponse().status in ((400, 423) if i == j else (403,))
+                    status = conn.getresponse().status
+                    expected = (423,) if locked else (400, 423)
+                    assert status in (expected if i == j else (403,)), (name, i, j, status)
+        assert control_icons() == [0, 0], '仅开始监听或无效协商不能标成受控'
         print('PASS: 占用端口提示、重试、独立链接和授权码')
         if live:
-            hold_game_key(stack, base + 'game', read(PIN), codes[1], event)
+            pin = read(PIN)
+            cdp = start_test_browser(stack, chrome_path, pin)
+            hold_game_key(cdp, base + 'game', codes[1], event)
+            wait_for(lambda: control_icons() == [0, 1], 3)
+            assert read(LINK) == base + 'editor', '未选中行的连接不能切换复制链接'
         # 模拟浏览器预连接及尚未完成握手的连接，检查停止不会等待客户端超时。
         for pending in (b'', b'\x16'):
             conn = stack.enter_context(socket.create_connection(('127.0.0.1', port), timeout=3))
@@ -252,12 +340,16 @@ def launch_test(build, exe, live=False, stalled=False, follow=False):
         print(f'PASS: 保留连接时停止共享耗时 {time.monotonic()-started:.2f} 秒', flush=True)
         assert not read(LINK) and not read(PIN)
         check_state(True, False)
+        assert control_icons() == [0, 0], '停止共享后不能保留受控图标'
         press(REMOVE)
         assert send(SHARES, 0x018B) == 1
         press(TOGGLE)
         wait_for(lambda: read(LINK) == base + 'game')
+        assert control_icons() == [0]
         if live:
-            hold_game_key(stack, base + 'game', read(PIN), codes[1], event)
+            assert read(PIN) == pin, '重启后测试主机身份发生变化'
+            hold_game_key(cdp, base + 'game', codes[1], event)
+            wait_for(lambda: control_icons() == [1], 3)
         # 复现点击停止后马上关窗，期间重复的关闭消息不应延后退出。
         started = time.monotonic()
         press(TOGGLE)

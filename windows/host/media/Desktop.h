@@ -2,6 +2,7 @@
 
 #include <d3d11.h>
 #include "WindowTarget.h"
+#include "WindowAccess.h"
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
@@ -14,6 +15,8 @@ namespace tv {
 struct DesktopSyncState;
 class GraphicsCapture;
 class HostedCapture;
+class WindowPaintCapture;
+struct ProcessSessionState;
 class WgcBridgeClient;
 using Microsoft::WRL::ComPtr;
 
@@ -26,6 +29,8 @@ struct Display {
     std::shared_ptr<WindowTarget> target;
     // 仅供应用共享使用。兼容档依然采集授权的 HWND，只改变像素转换和编码路径。
     bool windowReadback = false;
+    // 仅由本机共享项传入，不能用于授权显示器或切换到系统安全桌面。
+    WindowAccess windowAccess{};
     bool primary;
     UINT vendor;
     std::string gpu;
@@ -53,9 +58,14 @@ public:
     static std::unique_ptr<Desktop> create(const Display& display, std::string* err = nullptr,
                                            int targetWidth = 0, int targetHeight = 0,
                                            bool hdrOutput = false);
+    // 仅在明确授权的原 RDP 会话断开后，窗口帧池无法工作时才可改用窗口离屏绘制。
+    static std::unique_ptr<Desktop> createPaintedWindow(const Display& display, const ProcessSessionState& state,
+                                                        int width, int height);
+    WindowPaintStatus paintStatus() const;
     ~Desktop();
     // Acquires and converts on the same D3D11 device.
-    CaptureResult captureFrame(unsigned timeout, bool showCursor = false, std::string* err = nullptr);
+    // 仅离屏绘制使用 paintFps 主动请求窗口更新；WGC 和显示器采集仍按各自的帧到达事件运行。
+    CaptureResult captureFrame(unsigned timeout, bool showCursor = false, std::string* err = nullptr, int paintFps = 30);
     bool capture(unsigned timeout, bool showCursor = false, std::string* err = nullptr) {
         return captureFrame(timeout, showCursor, err) == CaptureResult::Frame;
     }
@@ -166,6 +176,7 @@ private:
     const char* colorConvertMode_ = "unknown";
     std::unique_ptr<GraphicsCapture> graphics_;
     std::unique_ptr<HostedCapture> hosted_;
+    std::unique_ptr<WindowPaintCapture> painted_;
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<IDXGIOutput1> outputDevice_;

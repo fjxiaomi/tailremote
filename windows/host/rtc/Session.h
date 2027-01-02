@@ -2,6 +2,7 @@
 #include "media/CapturePolicy.h"
 #include "Input.h"
 #include "WindowInput.h"
+#include "WindowRestore.h"
 #include "focus/TextFocusProbe.h"
 #include "Loopback.h"
 #include "RtcMedia.h"
@@ -47,6 +48,14 @@ struct SessionDiag {
     uint64_t connectedAtMs = 0;
 };
 
+// 只在本机验证原窗口恢复情况。记录采集、输入活动时间和已合成游戏的身份，不保存像素或输入内容。
+struct WindowActivity {
+    uint64_t frameAt{}, inputAt{};
+    HWND game{};
+};
+
+struct ProcessSessionState;
+
 class Session {
 public:
     Session(Rtc&, Display, int fps, int maxBitrate, bool showCursor = false,
@@ -54,7 +63,22 @@ public:
     ~Session();
     // 立即停止接受输入和发送新画面，补发按键释放。无需先等待编码器或网络线程退出。
     void closeSession();
+    // 仅由应用共享服务在协商和巡检时调用。返回假时应回收会话，不撤销本机窗口绑定。
+    bool syncWindowState(const ProcessSessionState& state);
+    // 仅统计当前已发送画面的交互代次，排除断开状态的缓存或还原中的暂态。
+    WindowActivity windowActivity();
+    // 仅由本行的连接巡检串行调用，不向未授权页面发送采集信息。
+    void publishWindowRates();
     bool valid() const { return transport_ != nullptr; }
+    // 必须在协商前预留接管；只做传输握手，旧控制者释放按键之前不启动新采集或投递输入。
+    bool reserveWindowControl();
+    bool grantWindowControl();
+    // 传输就绪不代表已获控制权；候选连接不参与工作进程的控制者计数。
+    bool controlConnected() const { return !waitingForGrant_.load(std::memory_order_acquire) && transportReady(); }
+    bool transportReady() const {
+        return connected_.load(std::memory_order_acquire) && dcOpen_.load(std::memory_order_acquire) &&
+               !closed_.load(std::memory_order_acquire);
+    }
 
     bool updateStream(std::optional<int> fps, std::optional<int> maxBitrate,
                       std::optional<bool> showCursor = std::nullopt, std::string* err = nullptr,
@@ -108,6 +132,10 @@ private:
     int fps_, maxBitrate_, startBitrate_;
     bool dataSaver_ = false;
     PixelSize encodedSize_{};
+    // 只在 negotiation_ 内写入和取出延迟启动参数；网络回调仅查看原子门禁。
+    struct DeferredVideo { VideoCodec codec; H264Profile profile; bool hdr; };
+    std::optional<DeferredVideo> deferredVideo_;
+    std::atomic_bool waitingForGrant_{false};
     std::atomic_bool offered_{false};
     bool rateConfigured_ = false;
     std::string remoteIceUfrag_;
@@ -115,7 +143,21 @@ private:
     std::chrono::steady_clock::time_point created_ = std::chrono::steady_clock::now();
     std::atomic_bool connected_{false};
     std::atomic_bool closed_{false};
-    std::atomic_bool windowReady_{false};
+    // 输入检查和登录会话状态切换串行，避免刚释放按键又收到上一代的按下；编码线程仅发布已发送代次。
+    std::mutex windowStateMutex_;
+    WindowRestore restore_; // 受 windowStateMutex_ 保护；断线时由析构函数释放还原占位。
+    bool restoreNotice_ = false;
+    std::atomic_uint64_t windowReadyGeneration_{0};
+    uint64_t windowInputAt_ = 0; // 仅在 windowStateMutex_ 内更新，不含按键或指针位置。
+    WindowSessionMode windowMode_ = WindowSessionMode::Interactive;
+    bool windowStalled_ = false; // 锁屏或断开 RDP 后没有新画面时暂停输入，刷新成功后恢复。
+    uint64_t windowChangedAt_ = 0;
+    // 采集线程也能因切换到离屏绘制而换代。只在输入线程完成旧按键释放后才接受新一代输入。
+    uint64_t windowInputGeneration_ = 1;
+    // 切换采集代次后重新采样，防止跨 RDP 断开/恢复的停顿被计入另一种模式。
+    uint64_t rateAt_{}, rateGeneration_{}, rateCaptured_{};
+    int rateEncoded_{};
+    uint64_t nextWindowNotice_ = 0; // 等待首帧时限频发送诊断，避免数据通道稍晚建立时漏报。
     std::atomic_bool dcOpen_{false};
     std::atomic<uint64_t> connectedAtMs_{0};
     std::atomic<uint64_t> lastKeyframeReqMs_{0};

@@ -15,11 +15,13 @@ public:
     ~LauncherView();
     bool attach(HWND dialog);
     void update(size_t count, Phase phase);
+    // 只重绘连接状态有变化的行，不改选中项、滚动位置和复制链接。
+    void setControlled(size_t row, bool controlled);
     void setWarning(bool warn);
     INT_PTR handle(UINT message, WPARAM w, LPARAM l);
 private:
     enum class Font { Small, Body, Strong, Heading, Title, Count };
-    enum class Icon { Window, List, Network, Plus, Trash, Refresh, Play, Stop, Copy, Shield, Info, Lock, Check };
+    enum class Icon { Window, Controlled, List, Network, Plus, Trash, Refresh, Play, Stop, Copy, Shield, Info, Lock, Check };
     HWND dialog_{};
     HWND hot_{};
     Phase phase_ = Phase::Idle;

@@ -86,8 +86,7 @@ VideoPipeline::VideoPipeline(Display display,
 
         auto runCaptureSession = [&](HDESK& assignedDesk, bool refreshOnStart) -> ThreadExit {
             // 应用共享不跟随桌面切换，更不能切入登录、锁屏或提权界面。
-            if (currentDisplay.target && isCurrentProcessSessionLocked()) return ThreadExit::Fatal;
-            DesktopSyncState sync = currentDisplay.target ? checkThreadInputDesktop() : syncThreadInputDesktopDetailed(&assignedDesk);
+            DesktopSyncState sync = currentDisplay.target ? DesktopSyncState{} : syncThreadInputDesktopDetailed(&assignedDesk);
             for (int attempt = 0;
                  attempt < 3 && !currentDisplay.target && !sync.attachedToInput &&
                  shouldRetryFreshThreadDesktopAttach(sync.lastError) && !stop.stop_requested();
@@ -134,16 +133,18 @@ VideoPipeline::VideoPipeline(Display display,
                     suppressedPid,
                     suppressedPid != 0u ? bridgeRecovery.suppressedUntilMs : 0u);
             };
-            auto attachEncoderCallback = [&](Encoder& enc, std::atomic_uint64_t& packetCount) {
-                enc.setPacketCallback([stats, &onPacket, &packetCount](const EncodedPacket& p) {
+            auto attachEncoderCallback = [&](Encoder& enc, std::atomic_uint64_t& packetCount, uint64_t generation) {
+                enc.setPacketCallback([stats, &onPacket, &packetCount, generation](const EncodedPacket& p) {
                     packetCount.fetch_add(1, std::memory_order_relaxed);
-                    if (onPacket) onPacket(p, static_cast<uint32_t>(p.pts));
+                    if (onPacket) onPacket(p, static_cast<uint32_t>(p.pts), generation);
                     std::lock_guard lock(stats->mutex);
                     stats->frames++;
                     stats->seconds += p.encodeSeconds;
                 });
             };
 
+            // 备用采集仅对这一代生效。真实锁屏、解锁或重连会递增代次，重新优先使用 WGC。
+            uint64_t paintGeneration = 0;
             while (!stop.stop_requested()) {
                 bool recreateRequested = false;
                 bool switchRequested = false;
@@ -161,6 +162,9 @@ VideoPipeline::VideoPipeline(Display display,
             std::string iterErr;
             bool iterFailed = false;
             {
+                // 代次必须在打开帧池前固定，而不是在异步编码回调里读取当前值。
+                const auto generation = stats->windowGeneration.load(std::memory_order_acquire);
+                bool disconnected = false;
                 std::atomic_uint64_t encoderPackets{0};
                 HardwareEncoderWatchdog encoderWatchdog{};
                 std::unique_ptr<Desktop> desktop;
@@ -224,7 +228,7 @@ VideoPipeline::VideoPipeline(Display display,
                     encoderForCpuInput = (desktop->texture() == nullptr);
                     encoderPackets.store(0, std::memory_order_release);
                     encoderWatchdog.reset(isHardwareEncoderImplementation(implementation));
-                    attachEncoderCallback(*encoder, encoderPackets);
+                    attachEncoderCallback(*encoder, encoderPackets, generation);
                     {
                         std::lock_guard lk(switchMutex_);
                         if (cancelledSeq_ >= pendingSeq) {
@@ -255,11 +259,39 @@ VideoPipeline::VideoPipeline(Display display,
                     switchCv_.notify_all();
                 } else {
                     const int initFps = std::max(1, stats->captureFps.load(std::memory_order_relaxed));
-                    const auto targetSize = targetSizeFor(currentDisplay, initFps);
                     const bool wantHdr = hdr && !hdrFallback && codec == VideoCodec::H265 && currentDisplay.hdr;
                     // 窗口实例过期时立即终止，防止重建帧池时采到另一个进程的窗口。
-                    if (currentDisplay.target && !currentDisplay.target->valid()) return ThreadExit::Fatal;
-                    desktop = Desktop::create(currentDisplay, &iterErr, targetSize.width, targetSize.height, wantHdr);
+                    ProcessSessionState state;
+                    if (currentDisplay.target) {
+                        state = currentProcessSessionState();
+                        const auto mode = state.windowMode(currentDisplay.windowAccess);
+                        if (mode == WindowSessionMode::Unavailable || !currentDisplay.target->valid()) return ThreadExit::Fatal;
+                        // 最小化时不反复创建帧池；还原后的外框可能已改变，必须按实际尺寸重新协商输出。
+                        if (IsIconic(currentDisplay.window)) stats->windowMinimized.store(true, std::memory_order_release);
+                        if (stats->windowMinimized.load(std::memory_order_acquire)) {
+                            waitForStop(40);
+                            continue;
+                        }
+                        RECT actual{};
+                        if (currentDisplay.target->frame(actual) && !EqualRect(&actual, &currentDisplay.bounds)) {
+                            currentDisplay.bounds = actual;
+                            if (onBoundsChanged) onBoundsChanged(actual);
+                        }
+                        // 断开后 RDP 显示适配器可能消失。仅对原窗口改用独立设备读回和软件编码，
+                        // 恢复连接后按原始协商重建，绝不尝试采集显示器或登录桌面。
+                        disconnected = mode == WindowSessionMode::RdpDisconnected;
+                        currentDisplay.windowReadback = display.windowReadback || disconnected;
+                    }
+                    const auto targetSize = targetSizeFor(currentDisplay, initFps);
+                    if (!disconnected || generation != paintGeneration)
+                        desktop = Desktop::create(currentDisplay, &iterErr, targetSize.width, targetSize.height, wantHdr);
+                    if (disconnected && !desktop) {
+                        desktop = Desktop::createPaintedWindow(currentDisplay, state, targetSize.width, targetSize.height);
+                        if (desktop) {
+                            paintGeneration = generation;
+                            iterErr.clear();
+                        }
+                    }
                     if (!desktop) {
                         iterFailed = true;
                     } else {
@@ -277,6 +309,9 @@ VideoPipeline::VideoPipeline(Display display,
                     }
 
                     bool valid = false;
+                    const bool painted = desktop->paintStatus() != WindowPaintStatus::Off;
+                    stats->windowPaint.store(desktop->paintStatus(), std::memory_order_release);
+                    ULONGLONG lastSourceFrame = GetTickCount64();
                     WindowFrameRecovery recovery{GetTickCount64(), currentDisplay.target && currentDisplay.target->hasEmbeddedSurface()};
                     uint64_t lastContentUs = 0;
                     int settleRemaining = 0;
@@ -299,6 +334,14 @@ VideoPipeline::VideoPipeline(Display display,
                                 switchRequested = true;
                                 break;
                             }
+                        }
+                        // 锁屏或 RDP 连接状态变化时丢弃合成缓存及旧关键帧，重新采集同一授权窗口和托管层。
+                        if (currentDisplay.target && IsIconic(currentDisplay.window))
+                            stats->windowMinimized.store(true, std::memory_order_release);
+                        if (currentDisplay.target && (stats->windowMinimized.load(std::memory_order_acquire) ||
+                            generation != stats->windowGeneration.load(std::memory_order_acquire))) {
+                            recreateRequested = true;
+                            break;
                         }
                         const int requestedFps = std::max(1, stats->captureFps.load(std::memory_order_relaxed));
                         const auto desiredSize = targetSizeFor(currentDisplay, requestedFps);
@@ -340,8 +383,31 @@ VideoPipeline::VideoPipeline(Display display,
                             }
                         }
                         if (currentDisplay.target && !currentDisplay.target->valid()) return ThreadExit::Fatal;
-                        auto res = desktop->captureFrame(waitMs, stats->showCursor.load(std::memory_order_relaxed), &iterErr);
+                        // 离屏绘制自己负责节拍，按完成通知立即收帧。每次最多等 16 毫秒，以便及时处理退出、还原及换代。
+                        auto res = desktop->captureFrame(painted ? 16u : waitMs, stats->showCursor.load(std::memory_order_relaxed), &iterErr, fps);
+                        // 最小化也可能发生在等待帧的过程中，此时 WGC 返回的零尺寸不代表授权已失效。
+                        if (currentDisplay.target && IsIconic(currentDisplay.window)) {
+                            stats->windowMinimized.store(true, std::memory_order_release);
+                            recreateRequested = true;
+                            break;
+                        }
                         const auto now = std::chrono::steady_clock::now();
+                        if (painted) stats->windowPaint.store(desktop->paintStatus(), std::memory_order_release);
+                        if (disconnected && !painted) {
+                            // WARP 读回仍依赖 WGC。首次等待或中途停帧超过限时，改让授权窗口自行绘制。
+                            // 只统计真实采集，不让编码器重发、刷新请求或静态保活延后切换。
+                            const auto clock = GetTickCount64();
+                            if (res == CaptureResult::Frame) lastSourceFrame = clock;
+                            if (res == CaptureResult::Error || (res == CaptureResult::Timeout && clock-lastSourceFrame >= 1200)) {
+                                auto expected = generation;
+                                if (stats->windowGeneration.compare_exchange_strong(expected, generation+1)) {
+                                    paintGeneration = generation+1;
+                                    stats->forceKeyFrame.store(true, std::memory_order_release);
+                                }
+                                recreateRequested = true;
+                                break;
+                            }
+                        }
                         if (bridgeRecovery.probedPid != 0 && desktop->isSoftwareCapture()) {
                             applyBridgeRecoveryPolicy(*desktop);
                         }
@@ -388,13 +454,17 @@ VideoPipeline::VideoPipeline(Display display,
                         }
                         const bool changed = (res == CaptureResult::Frame);
                         if (currentDisplay.target) {
+                            if (changed) {
+                                stats->windowFrameAt.store(GetTickCount64(), std::memory_order_release);
+                                stats->windowFrames.fetch_add(1, std::memory_order_relaxed);
+                            }
                             // 点击后若只收到超时，重开原窗口采集。下一张真实画面才请求关键帧，
                             // 避免把缓存中的静止画面误认作恢复成功。
                             if (changed && recovery.awaitFresh) {
                                 stats->forceKeyFrame.store(true, std::memory_order_release);
                                 recovery.awaitFresh = false;
                             }
-                            if (recovery.shouldReopen(GetTickCount64(), changed,
+                            if (!painted && recovery.shouldReopen(GetTickCount64(), changed,
                                     stats->windowInteraction.exchange(false, std::memory_order_acq_rel),
                                     stats->refreshWindow.exchange(false, std::memory_order_acq_rel))) {
                                 if (desktop->refreshWindowCapture(currentDisplay)) recovery.awaitFresh = true;
@@ -413,7 +483,8 @@ VideoPipeline::VideoPipeline(Display display,
 
                         bool encoded = false;
                         // Resend a still frame on a fast post-motion settle burst, then every 250 ms.
-                        if (valid && (changed || kfPending || now - lastSent >= stillInterval())) {
+                        // 正在离屏绘制时等待下一帧，不用旧帧填充帧率，也不因重复编码推迟真实绘制。
+                        if (valid && (changed || (!painted && (kfPending || now - lastSent >= stillInterval())))) {
                             if (encoder && ((rateChange && !firstPending) || encoderForCpuInput != desktop->isSoftwareCapture())) {
                                 encoder.reset();
                                 encoderPackets.store(0, std::memory_order_release);
@@ -455,7 +526,7 @@ VideoPipeline::VideoPipeline(Display display,
                                     encoderForCpuInput = (desktop->texture() == nullptr);
                                     encoderPackets.store(0, std::memory_order_release);
                                     encoderWatchdog.reset(isHardwareEncoderImplementation(implementation));
-                                    attachEncoderCallback(*encoder, encoderPackets);
+                                    attachEncoderCallback(*encoder, encoderPackets, generation);
                                     key = true;
                                     std::lock_guard lock(stats->mutex);
                                     stats->backend = implementation;
@@ -522,6 +593,8 @@ VideoPipeline::VideoPipeline(Display display,
                             }
                         }
 
+                        // 不对同一帧二次限速；离屏绘制超时后下一次 read 会接着等待原请求。
+                        if (painted) continue;
                         if (encoded) {
                             const auto afterEncode = std::chrono::steady_clock::now();
                             if (nativeRate && changed) {
@@ -562,7 +635,7 @@ VideoPipeline::VideoPipeline(Display display,
                 }
             }
                 if (iterFailed) {
-                    if (checkThreadInputDesktop().mismatch) return ThreadExit::DesktopSwitch;
+                    if (!currentDisplay.target && checkThreadInputDesktop().mismatch) return ThreadExit::DesktopSwitch;
                     ++consecutiveErrors;
                     const char* errCode = resolveCaptureErrorCode(isCurrentProcessSessionLocked());
                     std::lock_guard lock(stats->mutex);

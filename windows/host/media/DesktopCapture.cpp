@@ -4,6 +4,7 @@
 #include "DesktopSync.h"
 #include "GraphicsCapture.h"
 #include "HostedCapture.h"
+#include "WindowPaintCapture.h"
 #include "WgcTrayBridge.h"
 
 namespace tv {
@@ -53,6 +54,7 @@ bool Desktop::isSecureDesktopActive() {
 }
 
 const char* Desktop::captureMode() const {
+    if (painted_) return painted_->usesFullPaint() ? "window_paint_full_cpu" : "window_paint_cpu";
     if (softwareGdiFallback_) return "gdi_software";
     if (wgcBridge_) return "wgc_bridge";
     if (hosted_ && hosted_->hostsGames()) return windowReadback_ ? "wgc_hosted_cpu" : "wgc_hosted";
@@ -144,9 +146,14 @@ bool Desktop::readWindowPixels(ID3D11Texture2D* frame, const D3D11_TEXTURE2D_DES
     return true;
 }
 
-CaptureResult Desktop::captureFrame(unsigned timeout, bool showCursor, std::string* err) {
+CaptureResult Desktop::captureFrame(unsigned timeout, bool showCursor, std::string* err, int paintFps) {
     // 窗口共享不传输本地用户在其他应用上产生的光标形状。
     cursorShape_ = monitorCapture_ ? querySystemCursorShape() : "default";
+    if (painted_) {
+        const auto state = painted_->read(timeout, windowSize_, width_, height_, nv12Buffer_, paintFps);
+        if (state == CaptureResult::Frame) captureTimeNs_ = mediaNowNs();
+        return state;
+    }
     if (!monitorCapture_ && !graphics_) return CaptureResult::Error;
     if (softwareGdiFallback_) {
         return captureSoftwareGdi(timeout, showCursor, err);

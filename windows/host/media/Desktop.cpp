@@ -1,8 +1,10 @@
 #include "Desktop.h"
+#include "ActiveDisplayPaths.h"
 #include "CapturePolicy.h"
 #include "DesktopSync.h"
 #include "GraphicsCapture.h"
 #include "HostedCapture.h"
+#include "WindowPaintCapture.h"
 #include "WgcTrayBridge.h"
 #include <d3d10.h>
 #include <dxgi1_6.h>
@@ -40,22 +42,9 @@ bool sameLuid(LUID a, LUID b) {
 }
 
 std::vector<DisplayOwner> queryDisplayOwners() {
-    UINT32 pathCount = 0, modeCount = 0;
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
-    LONG status = ERROR_GEN_FAILURE;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        status = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount);
-        if (status != ERROR_SUCCESS || pathCount == 0) return {};
-        paths.resize(pathCount);
-        modes.resize(modeCount);
-        status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(),
-                                    &modeCount, modes.data(), nullptr);
-        if (status == ERROR_SUCCESS) break;
-        if (status != ERROR_INSUFFICIENT_BUFFER) return {};
-    }
-    if (status != ERROR_SUCCESS) return {};
-
+    const auto active = activeDisplayPaths();
+    const auto& paths = active.paths;
+    const auto pathCount = paths.size();
     std::vector<DisplayOwner> owners;
     owners.reserve(pathCount);
     for (UINT32 i = 0; i < pathCount; ++i) {
@@ -308,22 +297,9 @@ bool Desktop::findOutputOnAnyHardwareAdapter(IDXGIFactory1* factory, const wchar
 
 float Desktop::querySdrWhiteScale(const std::wstring& gdiDeviceName) {
     if (gdiDeviceName.empty()) return 1.0f;
-    UINT32 pathCount = 0, modeCount = 0;
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
-    LONG status = ERROR_GEN_FAILURE;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        status = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount);
-        if (status != ERROR_SUCCESS || pathCount == 0) return 1.0f;
-        paths.resize(pathCount);
-        modes.resize(modeCount);
-        status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(),
-                                    &modeCount, modes.data(), nullptr);
-        if (status == ERROR_SUCCESS) break;
-        if (status != ERROR_INSUFFICIENT_BUFFER) return 1.0f;
-    }
-    if (status != ERROR_SUCCESS) return 1.0f;
-
+    const auto active = activeDisplayPaths();
+    const auto& paths = active.paths;
+    const auto pathCount = paths.size();
     for (UINT32 i = 0; i < pathCount; ++i) {
         DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName{};
         sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
@@ -393,6 +369,27 @@ std::unique_ptr<Desktop> Desktop::create(const Display& display, std::string* er
     return d;
 }
 
+std::unique_ptr<Desktop> Desktop::createPaintedWindow(const Display& source, const ProcessSessionState& state,
+                                                       int width, int height) {
+    // 不复用显示器的 GDI 降级逻辑。即使没有 D3D 设备，也只能绘制明确绑定的窗口。
+    if (!source.target || !source.window || source.target->handle() != source.window || !source.target->valid() ||
+        state.windowMode(source.windowAccess) != WindowSessionMode::RdpDisconnected ||
+        width < 2 || height < 2 || width > 8192 || height > 8192 || int64_t(width)*height > 16777216) return {};
+    std::unique_ptr<Desktop> d(new Desktop());
+    d->bounds_ = source.bounds;
+    d->windowSize_ = {source.bounds.right-source.bounds.left, source.bounds.bottom-source.bounds.top};
+    d->width_ = width & ~1;
+    d->height_ = height & ~1;
+    d->windowReadback_ = true;
+    d->colorConvertMode_ = "paint_cpu_bt709";
+    d->painted_ = std::make_unique<WindowPaintCapture>(source.target);
+    return d;
+}
+
+WindowPaintStatus Desktop::paintStatus() const {
+    return painted_ ? painted_->status() : WindowPaintStatus::Off;
+}
+
 bool Desktop::resizeOutput(int width, int height, std::string* err) {
     if (width == width_ && height == height_) return true;
     if (isSoftwareCapture()) {
@@ -458,7 +455,8 @@ bool Desktop::initWindowReadback(const Display& display, std::string* err) {
 bool Desktop::refreshWindowCapture(const Display& source) {
     if (monitorCapture_ || !graphics_ || !source.target || !source.window ||
         source.window != source.target->handle() || !source.target->valid() ||
-        IsIconic(source.window) || !IsWindowVisible(source.window) || isCurrentProcessSessionLocked()) return false;
+        IsIconic(source.window) || !IsWindowVisible(source.window) ||
+        currentProcessSessionState().windowMode(source.windowAccess) == WindowSessionMode::Unavailable) return false;
     // 先启动替代帧池再释放旧帧池。创建失败仍保留现有采集，绝不退回显示器或桌面截图。
     auto next = GraphicsCapture::create(monitor_, device_.Get(), source.window, false, false,
                                         nullptr, nullptr, hdr_, true);

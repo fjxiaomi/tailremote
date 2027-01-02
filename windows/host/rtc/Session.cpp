@@ -1,6 +1,7 @@
 #include "Session.h"
 #include "video_budget.h"
 #include "media/MediaClock.h"
+#include "media/DesktopSync.h"
 #include "media/TimerResolution.h"
 #include "Service.h"
 #include "TailHTTP.h"
@@ -122,6 +123,165 @@ void Session::closeSession() {
     input_.close();
 }
 
+bool Session::reserveWindowControl() {
+    std::lock_guard lock(negotiation_);
+    if (!windowInput_ || !transport_ || offered_ || closed_ || waitingForGrant_) return false;
+    waitingForGrant_ = true;
+    return true;
+}
+
+bool Session::grantWindowControl() {
+    std::lock_guard lock(negotiation_);
+    if (!windowInput_ || !waitingForGrant_ || !transportReady()) return false;
+    // 原控制者已由共享项关闭。在本代视频首帧发出之前，系统仍会丢弃提前到达的按键。
+    windowReadyGeneration_.store(0, std::memory_order_release);
+    stats->forceKeyFrame.store(true, std::memory_order_release);
+    if (deferredVideo_) {
+        const auto video = *deferredVideo_;
+        deferredVideo_.reset();
+        startVideoLocked(video.codec, video.profile, fitPolicy_, video.hdr);
+    }
+    waitingForGrant_.store(false, std::memory_order_release);
+    return transportReady();
+}
+
+void Session::publishWindowRates() {
+    if (!windowInput_ || !controlConnected()) return;
+    const auto now = GetTickCount64();
+    const auto elapsed = now - rateAt_;
+    if (elapsed < 1000) return;
+    const auto generation = stats->windowGeneration.load(std::memory_order_acquire);
+    const auto captured = stats->windowFrames.load(std::memory_order_relaxed);
+    int encoded{};
+    const char* source = "unknown";
+    {
+        std::unique_lock lock(stats->mutex, std::try_to_lock);
+        if (!lock) return;
+        encoded = stats->frames;
+        if (stats->capture == "window_paint_cpu") source = "paint";
+        else if (stats->capture == "window_paint_full_cpu") source = "full";
+        else if (stats->capture.starts_with("wgc")) source = "wgc";
+    }
+    if (rateAt_ && elapsed <= 3000 && rateGeneration_ == generation && captured >= rateCaptured_ && encoded >= rateEncoded_) {
+        auto fps = [elapsed](uint64_t frames) { return std::to_string((frames * 1000 + elapsed/2) / elapsed); };
+        sendMessage(std::string("app-video-stats ") + source + " " + fps(captured-rateCaptured_) + " " + fps(encoded-rateEncoded_));
+    }
+    rateAt_ = now;
+    rateGeneration_ = generation;
+    rateCaptured_ = captured;
+    rateEncoded_ = encoded;
+}
+
+WindowActivity Session::windowActivity() {
+    if (!windowInput_ || !controlConnected()) return {};
+    std::lock_guard lock(windowStateMutex_);
+    if (windowMode_ != WindowSessionMode::Interactive || windowStalled_ || restore_.pending() ||
+        stats->windowMinimized.load() || stats->windowGeneration.load() != windowInputGeneration_ ||
+        windowReadyGeneration_.load() != windowInputGeneration_ || !display_.target->valid()) return {};
+    auto game = display_.target->followsClients() ? display_.target->currentClient() : display_.target;
+    RECT rect{};
+    HWND canvas = game && game->gameInput() && game->inputGameArea(rect) && !IsRectEmpty(&rect) ? game->gameInput() : nullptr;
+    return {stats->windowFrameAt.load(), windowInputAt_, canvas};
+}
+
+bool Session::syncWindowState(const ProcessSessionState& state) {
+    const auto mode = state.windowMode(display_.windowAccess);
+    if (!windowInput_ || mode == WindowSessionMode::Unavailable) return false;
+    std::unique_lock lock(windowStateMutex_);
+    const auto now = GetTickCount64();
+    if (mode != windowMode_) {
+        // 先阻止上一代输入并取消未完成的手势。新帧池发送首帧前，旧编码回调不能恢复控制。
+        windowMode_ = mode;
+        windowInputAt_ = 0;
+        restore_.reset();
+        restoreNotice_ = false;
+        stats->windowMinimized.store(false, std::memory_order_release);
+        windowStalled_ = false;
+        windowChangedAt_ = now;
+        nextWindowNotice_ = 0;
+        windowInputGeneration_ = stats->windowGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+        input_.release();
+        stats->forceKeyFrame.store(true, std::memory_order_release);
+        // 传输层回调也会进入输入路径，发通知前必须先退出临界区。
+        lock.unlock();
+        sendMessage(mode == WindowSessionMode::RdpDisconnected ? "app-rdp-disconnected" :
+                    mode == WindowSessionMode::Locked ? "app-locked" : "app-unlocked");
+        return true;
+    }
+    const auto generation = stats->windowGeneration.load(std::memory_order_acquire);
+    if (windowInputGeneration_ != generation) {
+        input_.release();
+        windowInputGeneration_ = generation;
+    }
+    const bool minimized = IsIconic(display_.window) || stats->windowMinimized.load(std::memory_order_acquire);
+    if (mode == WindowSessionMode::Interactive && (minimized || restore_.pending())) {
+        // 未成功协商、仅发送错误授权码或接管尚未确认时，禁止改动本机窗口。
+        if (!controlConnected()) return true;
+        if (!restore_.pending()) {
+            stats->windowMinimized.store(true, std::memory_order_release);
+            input_.release();
+        }
+        const bool fresh = !minimized && windowReadyGeneration_.load(std::memory_order_acquire) == generation;
+        const auto result = restore_.advance(*display_.target, now, fresh);
+        const char* message = restoreNotice_ ? nullptr : "app-restoring";
+        restoreNotice_ = true;
+        if (result == WindowRestore::Result::Capture) {
+            // 窗口重新可见不代表旧视频已经失效。销毁旧帧池和编码器并等待本代首帧。
+            windowInputGeneration_ = stats->windowGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+            stats->forceKeyFrame.store(true, std::memory_order_release);
+            stats->windowMinimized.store(false, std::memory_order_release);
+        } else if (result == WindowRestore::Result::Ready || result == WindowRestore::Result::Failed) {
+            const bool ok = result == WindowRestore::Result::Ready;
+            message = ok ? "app-restored" : "app-restore-failed";
+            restore_.reset();
+            restoreNotice_ = false;
+            windowStalled_ = !ok;
+        }
+        lock.unlock();
+        if (message) sendMessage(message);
+        return result != WindowRestore::Result::Failed;
+    }
+    const auto connectedAt = connectedAtMs_.load(std::memory_order_acquire);
+    if (mode == WindowSessionMode::Interactive || !connectedAt) return true;
+    // 首次连接从传输就绪开始计时。静止窗口先尝试重新取帧，持续收不到画面则断开而非盲控。
+    const auto last = std::max({connectedAt, windowChangedAt_, stats->windowFrameAt.load(std::memory_order_acquire)});
+    const auto silence = now > last ? now - last : 0;
+    const auto paint = stats->windowPaint.load(std::memory_order_acquire);
+    const bool rdp = mode == WindowSessionMode::RdpDisconnected;
+    const bool waiting = rdp && paint != WindowPaintStatus::Off && paint != WindowPaintStatus::Ready;
+    if (silence >= 3000 || waiting) {
+        if (!windowStalled_) {
+            windowStalled_ = true;
+            input_.release();
+            if (paint == WindowPaintStatus::Off) stats->refreshWindow.store(true, std::memory_order_release);
+        }
+    } else if (windowStalled_) {
+        windowStalled_ = false;
+        nextWindowNotice_ = 0;
+        lock.unlock();
+        if (rdp) sendMessage("app-rdp-resumed");
+        return true;
+    }
+    if (silence < 3000 || (silence < 8000 && now < nextWindowNotice_)) return true;
+    nextWindowNotice_ = now + 1500;
+    // 等待期间就通知控制端，避免超时时数据通道先断开，最终只剩一个笼统的连接错误。
+    lock.unlock();
+    if (rdp) {
+        const char* reason = "app-rdp-wgc";
+        switch (paint) {
+        case WindowPaintStatus::Rejected: reason = "app-rdp-rejected"; break;
+        case WindowPaintStatus::Empty: reason = "app-rdp-empty"; break;
+        case WindowPaintStatus::GameEmpty: reason = "app-rdp-game-empty"; break;
+        case WindowPaintStatus::Busy: case WindowPaintStatus::Waiting: reason = "app-rdp-busy"; break;
+        default: break;
+        }
+        sendMessage(reason);
+    }
+    if (silence < 8000) return true;
+    sendMessage(rdp ? "app-rdp-no-frame" : "app-lock-no-frame");
+    return false;
+}
+
 void Session::onConnectedCb(void* ud) {
     auto* self = static_cast<Session*>(ud);
     tailrtc_set_media_clock(self->transport_, mediaNowNs());
@@ -163,18 +323,34 @@ void Session::onTargetBitrateCb(void* ud, uint32_t bps) {
 
 void Session::onDataChannelOpenCb(void* ud, const char* label) {
     auto* self = static_cast<Session*>(ud);
-    if (label && std::strcmp(label, "mouse") == 0) return;
+    // Apps 页只有 input 是控制通道，不把鼠标、文件或空标签通道计作有效控制者。
+    if (self->windowInput_) {
+        if (!label || std::strcmp(label, "input") != 0) return;
+    } else if (label && std::strcmp(label, "mouse") == 0) return;
     self->dcOpen_.store(true, std::memory_order_release);
 }
 
 void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) {
     auto* self = static_cast<Session*>(ud);
     if (!data || len == 0 || self->closed_.load(std::memory_order_acquire)) return;
+    if (self->windowInput_ && !self->controlConnected()) return;
     self->peerEventCount_.fetch_add(1, std::memory_order_relaxed);
-    // 只有媒体开始发送后才允许在共享窗口上操作，防止尚未有画面时盲发输入。
-    if (self->windowInput_ && !self->windowReady_.load(std::memory_order_acquire)) return;
     if (data[0] >= TR_WIRE_OP_MOUSE_MOVE && data[0] <= TR_WIRE_OP_PEN) {
-        self->input_.receiveBinary(data, len);
+        if (self->windowInput_) {
+            // 仅限制真实输入，等待新画面时仍允许刷新、释放和切换操作模式。
+            std::lock_guard lock(self->windowStateMutex_);
+            const auto paint = self->stats->windowPaint.load(std::memory_order_acquire);
+            if (self->restore_.pending() || self->stats->windowMinimized.load(std::memory_order_acquire) ||
+                IsIconic(self->display_.window) || (paint != WindowPaintStatus::Off && paint != WindowPaintStatus::Ready) ||
+                self->windowStalled_ || self->windowReadyGeneration_.load(std::memory_order_acquire) != self->windowInputGeneration_ ||
+                self->stats->windowGeneration.load(std::memory_order_acquire) != self->windowInputGeneration_) return;
+            self->input_.receiveBinary(data, len);
+            tr_wire_input_t parsed{};
+            if (data[0] >= TR_WIRE_OP_MOUSE_DOWN && data[0] <= TR_WIRE_OP_TEXT &&
+                tr_wire_parse_input(data, len, &parsed)) self->windowInputAt_ = GetTickCount64();
+        } else {
+            self->input_.receiveBinary(data, len);
+        }
         // 只有该连接发来的正常松手才回显落点。离开输入锁后再发送，不在释放或断线时发通知。
         if (self->windowInput_ && data[0] == TR_WIRE_OP_MOUSE_UP) {
             if (auto point = self->windowInput_->takeGamePoint())
@@ -255,7 +431,9 @@ void Session::startVideoLocked(VideoCodec codec, H264Profile h264Profile, Captur
     }
     auto pipeline = std::make_unique<VideoPipeline>(
         display_, stats, codec, h264Profile, fitPolicy, initialRate,
-        [this](const EncodedPacket& p, uint32_t rtpTs90k) {
+        [this](const EncodedPacket& p, uint32_t rtpTs90k, uint64_t generation) {
+            if (windowInput_ && (stats->windowMinimized.load(std::memory_order_acquire) ||
+                generation != stats->windowGeneration.load(std::memory_order_acquire))) return;
             if (closed_.load(std::memory_order_acquire) ||
                 !connected_.load(std::memory_order_acquire) || !transport_ || !p.data || p.size == 0) return;
             tailrtc_video_frame_t vf{};
@@ -265,8 +443,9 @@ void Session::startVideoLocked(VideoCodec codec, H264Profile h264Profile, Captur
             vf.is_avcc = 0; // WMF outputs Annex-B start-code NAL units
             vf.rtp_timestamp_90khz = rtpTs90k;
             vf.is_keyframe = p.key ? 1 : 0;
-            tailrtc_send_video_frame_ex(transport_, &vf);
-            if (windowInput_) windowReady_.store(true, std::memory_order_release);
+            // 无传输连接、队列溢出或打包失败时不能将本代标为已出画。
+            const int packets = tailrtc_send_video_frame_ex(transport_, &vf);
+            if (windowInput_ && packets > 0) windowReadyGeneration_.store(generation, std::memory_order_release);
         },
         [this](RECT b) { if (textFocus_) textFocus_->cancel(); input_.setBounds(b); },
         [this] { closeSession(); },
@@ -406,7 +585,8 @@ bool Session::answer(const std::string& offer, const std::vector<std::string>& h
         const bool hdrPipeline = wantMain10 &&
                                  negotiatedCodec_ == TAILRTC_CODEC_H265 &&
                                  st.negotiated_h265_profile_id == 2;
-        startVideoLocked(encCodec, h264Profile, fitPolicy_, hdrPipeline);
+        if (waitingForGrant_) deferredVideo_ = DeferredVideo{encCodec, h264Profile, hdrPipeline};
+        else startVideoLocked(encCodec, h264Profile, fitPolicy_, hdrPipeline);
         syncAudioLocked(audio && st.audio_enabled != 0);
     } else {
         const std::string newUfrag = extractSdpAttr(offer, "a=ice-ufrag:");
@@ -566,6 +746,9 @@ bool Session::expired() const {
         return std::chrono::steady_clock::now() - created_ > std::chrono::seconds(40);
     }
     if (!transport_) return true;
+    // 只建立 ICE 而始终没有可靠控制通道，不能占用还原队列或长期保留未控制的连接。
+    if (windowInput_ && !dcOpen_.load(std::memory_order_acquire) &&
+        std::chrono::steady_clock::now() - created_ > std::chrono::seconds(40)) return true;
     tailrtc_stats_t st{};
     tailrtc_get_stats(transport_, &st);
     const uint64_t signals = st.rtcp_rr_received + st.pli_count + st.fir_count + st.nack_count +

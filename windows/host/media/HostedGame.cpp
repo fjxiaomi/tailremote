@@ -55,7 +55,7 @@ bool placement(HWND host, HWND canvas, const RECT& root, RECT& area) {
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(host, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
     RECT child{}, intersection{};
-    if (FAILED(DwmGetWindowAttribute(host, DWMWA_EXTENDED_FRAME_BOUNDS, &area, sizeof(area))) ||
+    if (!WindowTarget::visualBounds(host, area) ||
         !GetWindowRect(canvas, &child) || !EqualRect(&child, &area) || !IntersectRect(&intersection, &root, &area) ||
         !EqualRect(&intersection, &area)) return false;
     HWND sibling{};
@@ -91,7 +91,7 @@ bool WindowTarget::inputGameArea(RECT& screen) const {
 }
 
 std::shared_ptr<WindowTarget> WindowTarget::borrow(const Binding& source) {
-    auto root = pin(source.main.window, nullptr, nullptr, &source.main);
+    auto root = pin(source.main.window, nullptr, nullptr, &source.main, true);
     if (!root) return {};
     if (source.follow) {
         if (source.layer.window || source.game.window || !root->usesWinit()) return {};
@@ -105,7 +105,8 @@ std::shared_ptr<WindowTarget> WindowTarget::borrow(const Binding& source) {
     root->layer_ = pin(source.layer.window, nullptr, nullptr, &source.layer);
     root->game_ = pin(source.game.window, source.layer.window, nullptr, &source.game);
     RECT frame{}, area{};
-    if (!root->layer_ || !root->game_ || !root->gameFrame(frame, area)) return {};
+    // 最小化期间布局不可用，只借用面板原先固定的实例。还原后必须重新核对布局才可控制游戏。
+    if (!root->layer_ || !root->game_ || (!IsIconic(root->handle()) && !root->gameFrame(frame, area))) return {};
     return root;
 }
 
@@ -175,7 +176,7 @@ bool WindowTarget::isStoneAge() const {
 
 std::shared_ptr<WindowTarget> WindowTarget::withClientFollowing() const {
     if (parent_ || hostsGames() || !usesWinit()) return {};
-    auto result = bind(window_);
+    auto result = bindForShare(window_);
     if (!result || result->pid_ != pid_ || !valid()) return {};
     result->follow_ = true;
     return result;

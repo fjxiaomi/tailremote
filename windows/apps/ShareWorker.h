@@ -14,6 +14,11 @@ public:
     void stop();
     bool stopping() const { return deadline_ != 0; }
     const char* fingerprint() const;
+    // 仅读取本轮映射中的行状态，不等待网络线程或采集线程。
+    bool controlled(size_t row) const;
+    // 仅在面板线程当次轮询内使用，不能跨工作进程的退出或替换保留指针。
+    LocalActivity* activity(size_t row);
+    DWORD pid() const { return page_ ? GetProcessId(process_) : 0; }
     // 仅在界面定时器调用。未退出时立即返回 false，绝不在消息循环中等待工作进程。
     bool finished(std::string& error);
 private:

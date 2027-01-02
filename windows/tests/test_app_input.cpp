@@ -1,5 +1,10 @@
 #include "rtc/Session.h"
+#include "../apps/AppServer.h"
+#include "media/DesktopSync.h"
+#include <roapi.h>
+#include <mmsystem.h>
 #include <cstdio>
+#include <latch>
 #include <string>
 #include <vector>
 
@@ -14,8 +19,56 @@ struct AppInputTestAccess {
     }
     static bool isolated(Session& s) { return s.windowInput_ && !s.textFocus_; }
     // 测试不启动编码器，显式模拟首帧已发送；首帧之前的输入应被丢弃。
-    static void firstFrame(Session& s) { s.windowReady_ = true; }
+    static void channel(Session& s, const char* label) { Session::onDataChannelOpenCb(&s, label); }
+    static auto holdVideo(Session& s) { return std::unique_lock(s.videoMutex_); }
+    static void online(Session& s) {
+        s.connected_ = true;
+        channel(s, "input");
+        s.connectedAtMs_ = GetTickCount64();
+    }
+    static void firstFrame(Session& s) {
+        if (!s.connected_) online(s);
+        s.windowReadyGeneration_ = s.stats->windowGeneration.load();
+    }
+    // 真实编码回调仅在该代输出关键帧后标记；不连接外部控制端，不将包发送出进程。
+    static void acceptPacket(Session& s, const EncodedPacket& p, uint64_t generation) {
+        if (p.key && p.data && p.size && generation == s.stats->windowGeneration.load())
+            s.windowReadyGeneration_ = generation;
+    }
+    static bool ready(Session& s) {
+        std::lock_guard lock(s.windowStateMutex_);
+        return !s.restore_.pending() && s.windowReadyGeneration_.load() == s.stats->windowGeneration.load();
+    }
+    // 只移动测试会话的计时起点，验证超时路径不需要真的锁住测试者的电脑。
+    static void silentFor(Session& s, uint64_t ms) {
+        s.connectedAtMs_ = s.windowChangedAt_ = GetTickCount64() - ms;
+        s.stats->windowFrameAt = 0;
+    }
     static void close(Session& s) { s.closeSession(); }
+};
+}
+
+namespace tv::apps {
+// 仅替代网络握手。候选提交、租约撤销、心跳和输入投递均走真实共享项代码。
+struct AppShareTestAccess {
+    static void attach(Share& share, LocalActivity& status, std::unique_ptr<Session> initial) {
+        share.activity_ = &status;
+        share.session_ = std::move(initial);
+        share.generation_ = 1;
+        share.lease_ = "old";
+        share.publishControl();
+    }
+    static void reserve(Share& share, std::unique_ptr<Session> candidate) {
+        share.pending_ = std::move(candidate);
+        share.pendingLease_ = "new";
+        share.deadline_ = GetTickCount64() + 12000;
+    }
+    static auto holdSession(Share& share) { return std::unique_lock(share.mutex_); }
+    static unsigned failures(const Share& share) { return share.attempts_; }
+    static bool pending(Share& share) { return bool(share.pending_); }
+    static void tick(Share& share, const ProcessSessionState& state, bool timeout = false) {
+        share.advanceTakeover(state, timeout ? share.deadline_ : GetTickCount64());
+    }
 };
 }
 
@@ -24,6 +77,24 @@ using namespace tv;
 
 // 用子进程的两个真实 HWND 检查授权边界；无须采集桌面，也不依赖浏览器和 GPU。
 int wmain(int argc, wchar_t** argv) {
+    // 不实际操作 Windows 登录状态。仅在最初授权的 RDP 会话中接受断开，且不能靠 UNLOCK 标志放行。
+    using Mode = WindowSessionMode;
+    const WindowAccess lockOnly{true}, remote{true, 7};
+    const ProcessSessionState unlocked{WTS_SESSIONSTATE_UNLOCK, WTSActive, 7};
+    const ProcessSessionState locked{WTS_SESSIONSTATE_LOCK, WTSActive, 7};
+    const ProcessSessionState consoleLock{WTS_SESSIONSTATE_LOCK, WTSDisconnected, 7, true};
+    const ProcessSessionState detached{WTS_SESSIONSTATE_LOCK, WTSDisconnected, 7};
+    const ProcessSessionState detachedOpen{WTS_SESSIONSTATE_UNLOCK, WTSDisconnected, 7};
+    const ProcessSessionState other{WTS_SESSIONSTATE_LOCK, WTSDisconnected, 8};
+    const ProcessSessionState unknown{-1, WTSDisconnected, 7};
+    const ProcessSessionState ended{WTS_SESSIONSTATE_LOCK, WTSDown, 7};
+    CHECK(unlocked.windowMode({}) == Mode::Interactive && unlocked.windowMode(remote) == Mode::Interactive);
+    CHECK(locked.windowMode({}) == Mode::Unavailable && locked.windowMode(lockOnly) == Mode::Locked);
+    CHECK(consoleLock.windowMode(lockOnly) == Mode::Locked && consoleLock.windowMode({}) == Mode::Unavailable);
+    CHECK(detached.windowMode(lockOnly) == Mode::Unavailable && detachedOpen.windowMode({}) == Mode::Unavailable);
+    CHECK(detached.windowMode(remote) == Mode::RdpDisconnected && detachedOpen.windowMode(remote) == Mode::RdpDisconnected);
+    CHECK(other.windowMode(remote) == Mode::Unavailable && unknown.windowMode(remote) == Mode::Unavailable);
+    CHECK(ended.windowMode(remote) == Mode::Unavailable && ProcessSessionState{}.windowMode(remote) == Mode::Unavailable);
     // 普通静态窗口不重建；嵌入式渲染、输入后静默和手动恢复均按真实到帧独立计时。
     WindowFrameRecovery ordinary{100, false};
     CHECK(!ordinary.shouldReopen(8000, false, false, false));
@@ -42,7 +113,15 @@ int wmain(int argc, wchar_t** argv) {
     const bool follow = argc == 3 && !wcscmp(argv[2], L"--follow");
     const bool hosted = argc == 3 && !wcscmp(argv[2], L"--workbench");
     const bool iced = argc == 3 && !wcscmp(argv[2], L"--iced");
-    const bool sdl = argc == 3 && !hosted && !iced && !follow;
+    const bool readback = argc == 3 && !wcscmp(argv[2], L"--window-readback");
+    const bool paint = argc == 3 && !wcscmp(argv[2], L"--window-paint");
+    const bool paintRate = argc == 3 && !wcscmp(argv[2], L"--paint-rate");
+    const bool paintHosted = argc == 3 && !wcscmp(argv[2], L"--paint-hosted");
+    const bool retry = argc == 3 && !wcscmp(argv[2], L"--retry");
+    const bool takeover = argc == 3 && !wcscmp(argv[2], L"--takeover");
+    const bool restore = argc == 3 && !wcscmp(argv[2], L"--restore");
+    const bool restoreMedia = argc == 3 && !wcscmp(argv[2], L"--restore-media");
+    const bool sdl = argc == 3 && !hosted && !iced && !follow && !readback && !paint && !paintHosted && !paintRate && !restore && !restoreMedia && !takeover && !retry;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SECURITY_ATTRIBUTES attrs{sizeof(attrs), nullptr, TRUE};
     HANDLE readPipe, writePipe;
@@ -53,7 +132,7 @@ int wmain(int argc, wchar_t** argv) {
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = si.hStdError = writePipe;
     std::wstring command = L"\"" + std::wstring(argv[1]) + L"\"";
-    if (hosted) command += L" --workbench";
+    if (hosted || paintHosted || paintRate) command += L" --workbench";
     if (follow) command += L" --follow";
     if (sdl) command += L" -B \"" + std::wstring(argv[2]) + L"\"";
     CHECK(CreateProcessW(argv[1], command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &process));
@@ -155,7 +234,373 @@ int wmain(int argc, wchar_t** argv) {
     CHECK(std::sscanf(line().c_str(), "ready %llu %llu", &editor, &game) == 2);
     const auto a = create(editor), b = create(game);
     CHECK(a.target && b.target && a.target->valid() && b.target->valid());
+    // 只标记当前子进程的测试窗口，验证另一面板无法绑定机主审批界面，旧授权也不能继续使用。
+    CHECK(SetPropW(a.window, WindowTarget::localOnly, HANDLE(1)));
+    CHECK(!WindowTarget::bindForShare(a.window) && !a.target->valid());
+    CHECK(RemovePropW(a.window, WindowTarget::localOnly) && a.target->valid());
     CHECK(!a.target->contains(b.window) && !b.target->contains(a.window));
+    if (retry) {
+        using Access = apps::AppShareTestAccess;
+        apps::LocalActivity status;
+        apps::Share share("game", b.target, lockOnly);
+        CHECK(share.setCode("fixture-test-only"));
+        std::atomic_bool stopping{false};
+        auto offer = [&](bool correct) {
+            http::Request req;
+            req.body = correct ? R"({"code":"fixture-test-only","sdp":""})" : R"({"code":"bad","sdp":""})";
+            http::Response res;
+            share.connect(rtc, "127.0.0.1", req, res, stopping);
+            return res;
+        };
+        {
+            // 真实持锁模拟旧会话清理。空 SDP 必须到达协商校验；不需要网络对端或真实切断 RDP。
+            std::latch held(1);
+            std::jthread busy([&](std::stop_token stop) {
+                auto lock = Access::holdSession(share);
+                held.count_down();
+                while (!stop.stop_requested()) Sleep(5);
+            });
+            held.wait();
+            CHECK(offer(false).status == 403 && Access::failures(share) == 1);
+            const auto waiting = offer(true);
+            CHECK(waiting.status == 503 && Access::failures(share) == 0);
+            CHECK(waiting.headers.contains("Retry-After") && waiting.headers.contains("X-App-Window-State"));
+        }
+        {
+            std::latch held(1);
+            std::jthread brief([&] {
+                auto lock = Access::holdSession(share);
+                held.count_down();
+                Sleep(120);
+            });
+            held.wait();
+            CHECK(offer(true).status == 400 && Access::failures(share) == 0);
+        }
+        // 直接阻塞旧编码器回收，确保新请求不受驱动清理影响。只锁住本测试创建的会话。
+        auto old = std::make_unique<Session>(rtc, b, 30, 4000000);
+        Control::online(*old);
+        auto paused = Control::holdVideo(*old);
+        Access::attach(share, status, std::move(old));
+        share.stop();
+        CHECK(!status.read()->generation && offer(true).status == 400);
+        paused.unlock();
+        for (int i = 0; i < 8; ++i) CHECK(offer(false).status == 403);
+        auto limited = offer(true);
+        CHECK(limited.status == 429 && limited.headers.contains("Retry-After"));
+        CHECK(!limited.headers.contains("X-App-Window-State") && !limited.headers.contains("X-App-Recovery"));
+        CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0) && PostMessageW(b.window, WM_CLOSE, 0, 0));
+        CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
+        return 0;
+    }
+    if (takeover) {
+        using Access = apps::AppShareTestAccess;
+        apps::LocalActivity status;
+        apps::Share share("game", b.target, {});
+        auto revoke = [&](const char* lease) {
+            http::Request req;
+            req.headers["x-app-lease"] = lease;
+            http::Response res;
+            share.disconnect(req, res);
+            return res.status;
+        };
+        auto initial = std::make_unique<Session>(rtc, b, 30, 4000000);
+        CHECK(initial->valid());
+        Control::channel(*initial, "mouse");
+        Control::channel(*initial, "other");
+        CHECK(!initial->controlConnected());
+        Control::firstFrame(*initial);
+        Control::packet(*initial, {5,0,0,4,'K','e','y','D'});
+        CHECK(line() == "start 40");
+        Access::attach(share, status, std::move(initial));
+        const auto first = status.read();
+        CHECK(first && first->generation == 1 && first->live(GetTickCount64()));
+        CHECK(!first->live(first->heartbeat + 5000));
+        // 只有当前控制租约才能回复本机挑战。测试值不进行签名校验，面板另有 CNG 互操作用例。
+        const auto respond = [&](const char* lease, const std::string& nonce) {
+            http::Request req;
+            req.headers["x-app-lease"] = lease;
+            req.body = R"({"nonce":")" + nonce + R"(","key":"","signature":""})";
+            http::Response res;
+            share.deviceReply(req, res);
+            return res.status;
+        };
+        status.observing = true;
+        const std::string nonce(64, 'a');
+        CHECK(respond("old", nonce) == 403);
+        status.device.send({apps::DevicePort::Kind::Pair, 1, GetTickCount64()+5000, nonce});
+        CHECK(respond("new", nonce) == 403 && respond("old", "other") == 403);
+        CHECK(respond("old", nonce) == 202 && respond("old", nonce) == 403);
+        CHECK(status.device.reply().generation == 1 && status.device.reply().nonce == nonce);
+        status.device.send({});
+        // 异常中止、超时以及用户取消候选都不应移除原控制者或发出松键。
+        for (int i = 0; i < 3; ++i) {
+            auto candidate = std::make_unique<Session>(rtc, b, 30, 4000000);
+            CHECK(candidate->reserveWindowControl());
+            if (i == 2) Control::close(*candidate);
+            Access::reserve(share, std::move(candidate));
+            if (i == 0) CHECK(revoke("new") == 204);
+            else Access::tick(share, unlocked, i == 1);
+            CHECK(!Access::pending(share) && status.read()->generation == 1);
+        }
+        auto next = std::make_unique<Session>(rtc, b, 30, 4000000);
+        auto& replacement = *next;
+        CHECK(replacement.reserveWindowControl());
+        Access::reserve(share, std::move(next));
+        Access::tick(share, unlocked);
+        CHECK(Access::pending(share) && status.read()->generation == 1);
+        Control::firstFrame(replacement);
+        CHECK(replacement.transportReady() && !replacement.controlConnected());
+        Control::packet(replacement, {5,0,0,4,'K','e','y','D'});
+        CHECK(PostMessageW(b.window, WM_APP+3, TRUE, 0) && line() == "enabled");
+        Access::tick(share, unlocked);
+        CHECK(!Access::pending(share) && replacement.controlConnected() && line().starts_with("stop "));
+        CHECK(status.read()->generation == 2 && revoke("old") == 403 && revoke("invalid") == 403);
+        // 交接前的画面不能放行新输入；收到新帧后再按下，退出必须释放。
+        Control::packet(replacement, {5,0,0,4,'K','e','y','D'});
+        CHECK(PostMessageW(b.window, WM_APP+3, TRUE, 0) && line() == "enabled");
+        Control::firstFrame(replacement);
+        Control::packet(replacement, {5,0,0,4,'K','e','y','D'});
+        CHECK(line().starts_with("start "));
+        CHECK(revoke("new") == 204 && line().starts_with("stop ") && !status.read()->generation);
+        CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0) && PostMessageW(b.window, WM_CLOSE, 0, 0));
+        CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
+        return 0;
+    }
+    if (restoreMedia) {
+        // 真实走过最小化、WGC 取帧、软件编码和窗口消息输入。只替换最外层网络传输。
+        CHECK(SUCCEEDED(RoInitialize(RO_INIT_MULTITHREADED)));
+        struct Apartment { ~Apartment() { RoUninitialize(); } } apartment;
+        auto source = b;
+        source.windowReadback = true;
+        ShowWindow(b.window, SW_SHOWMINNOACTIVE);
+        CHECK(source.target->negotiationBounds(source.bounds));
+        {
+            Session session(rtc, source, 30, 4000000);
+            std::atomic_bool failed{false};
+            VideoPipeline pipeline(source, session.stats, VideoCodec::H264, H264Profile::Baseline, {}, 4000000,
+                [&](const EncodedPacket& packet, uint32_t, uint64_t generation) {
+                    Control::acceptPacket(session, packet, generation);
+                }, {}, [&] { failed = true; });
+            Control::online(session);
+            auto waitForFrame = [&] {
+                const auto generation = session.stats->windowGeneration.load();
+                const auto until = GetTickCount64()+6500;
+                while (GetTickCount64() < until && !failed) {
+                    if (!session.syncWindowState(unlocked)) return false;
+                    if (!IsIconic(b.window) && session.stats->windowGeneration.load() != generation &&
+                        Control::ready(session) && session.windowActivity().frameAt) return true;
+                    Sleep(45);
+                }
+                return false;
+            };
+            CHECK(waitForFrame());
+            const auto baseline = session.windowActivity();
+            CHECK(!baseline.inputAt);
+            Control::packet(session, {5});
+            CHECK(!session.windowActivity().inputAt);
+            Sleep(30);
+            Control::packet(session, {5,0,0,4,'K','e','y','D'});
+            CHECK(line() == "start 40");
+            const auto inputAt = session.windowActivity().inputAt;
+            CHECK(inputAt > baseline.frameAt);
+            for (int i = 0; i < 120 && session.windowActivity().frameAt <= inputAt; ++i) Sleep(20);
+            CHECK(session.windowActivity().frameAt > inputAt);
+            ShowWindow(b.window, SW_SHOWMINNOACTIVE);
+            CHECK(waitForFrame() && line().starts_with("stop "));
+            CHECK(!failed && session.windowActivity().frameAt > baseline.frameAt);
+        }
+        CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0) && PostMessageW(b.window, WM_CLOSE, 0, 0));
+        CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
+        return 0;
+    }
+    if (restore) {
+        // 只操作本次启动的夹具，不使用浏览器、桌面服务或真实 Windows 锁屏。
+        const RECT before = b.bounds;
+        ShowWindow(b.window, SW_SHOWMINNOACTIVE);
+        CHECK(IsIconic(b.window));
+        auto grant = WindowTarget::bindForShare(b.window);
+        CHECK(grant && !WindowTarget::bind(b.window));
+        auto target = WindowTarget::borrow(grant->binding());
+        RECT rect{};
+        CHECK(target && !target->frame(rect) && target->negotiationBounds(rect));
+        Session session(rtc, b, 30, 4000000);
+        CHECK(session.syncWindowState(unlocked) && IsIconic(b.window));
+        Control::online(session);
+        Control::firstFrame(session);
+        if (currentProcessSessionState().locked()) {
+            // 即使传入刚过期的解锁快照，真实锁屏下仍不可弹出或激活原窗口。
+            CHECK(!session.syncWindowState(unlocked) && IsIconic(b.window));
+            CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0) && PostMessageW(b.window, WM_CLOSE, 0, 0));
+            CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
+            std::puts("PASS: 真实锁屏拒绝还原；正常和最大化还原需在交互桌面另测");
+            return 0;
+        }
+        auto waitVisible = [&](bool expectZoomed) {
+            const auto old = session.stats->windowGeneration.load();
+            const auto until = GetTickCount64()+3500;
+            while (GetTickCount64() < until) {
+                if (!session.syncWindowState(unlocked)) return false;
+                if (session.stats->windowGeneration.load() != old && !IsIconic(b.window) &&
+                    !session.stats->windowMinimized && bool(IsZoomed(b.window)) == expectZoomed) return true;
+                Sleep(30);
+            }
+            return false;
+        };
+        CHECK(waitVisible(false) && target->frame(rect) && EqualRect(&rect, &before));
+        Control::packet(session, {5,0,0,4,'K','e','y','D'});
+        CHECK(PostMessageW(b.window, WM_APP+3, TRUE, 0) && line() == "enabled");
+        Control::firstFrame(session);
+        CHECK(session.syncWindowState(unlocked));
+        Control::packet(session, {5,0,0,4,'K','e','y','D'});
+        CHECK(line().starts_with("start "));
+        ShowWindow(b.window, SW_SHOWMINNOACTIVE);
+        CHECK(waitVisible(false) && line().starts_with("stop "));
+        Control::firstFrame(session);
+        CHECK(session.syncWindowState(unlocked));
+        ShowWindow(b.window, SW_SHOWMAXIMIZED);
+        CHECK(IsZoomed(b.window));
+        ShowWindow(b.window, SW_SHOWMINNOACTIVE);
+        CHECK(IsIconic(b.window) && waitVisible(true));
+        Control::firstFrame(session);
+        CHECK(session.syncWindowState(unlocked));
+        // 连续最小化必须限次，不能反复与本地操作争抢窗口。
+        ShowWindow(b.window, SW_SHOWMINNOACTIVE);
+        CHECK(!session.syncWindowState(unlocked) && IsIconic(b.window));
+        CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0) && PostMessageW(b.window, WM_CLOSE, 0, 0));
+        CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
+        CHECK(!target->valid());
+        return 0;
+    }
+    if (paintRate) {
+        // 在独立工作台夹具中模拟 RDP 断开，只统计实际绘制并交给 H.264 编码器的帧，不计缓存重发。
+        UINT_PTR layer{}, canvas{};
+        CHECK(std::sscanf(line().c_str(), "hosted %llu %llu", &layer, &canvas) == 2);
+        CHECK(SUCCEEDED(RoInitialize(RO_INIT_MULTITHREADED)));
+        struct Apartment { ~Apartment() { RoUninitialize(); } } apartment;
+        CHECK(timeBeginPeriod(1) == TIMERR_NOERROR);
+        struct Clock { ~Clock() { timeEndPeriod(1); } } clock;
+        constexpr int width = 1662, height = 952;
+        CHECK(SetWindowPos(b.window, HWND_BOTTOM, 0, 0, width, height, SWP_NOACTIVATE | SWP_NOMOVE));
+        auto source = b;
+        source.target = b.target->withHostedGame();
+        source.windowAccess = remote;
+        CHECK(source.target && source.target->frame(source.bounds));
+        CHECK(source.bounds.right-source.bounds.left == width && source.bounds.bottom-source.bounds.top == height);
+        auto capture = Desktop::createPaintedWindow(source, detached, width, height);
+        CHECK(capture);
+        std::string name, error;
+        std::atomic_int packets{};
+        auto encoder = selectSoftwareEncoder(width, height, VideoCodec::H264, 30, 12000000, name, {}, &error);
+        CHECK(encoder);
+        encoder->setPacketCallback([&](const EncodedPacket& packet) { if (packet.size && packet.data) ++packets; });
+        const auto begin = std::chrono::steady_clock::now();
+        const auto end = begin + std::chrono::seconds(3);
+        int frames = 0, minY = 255, maxY = 0;
+        double encodeMs = 0;
+        while (std::chrono::steady_clock::now() < end) {
+            if (!capture->capture(16)) continue;
+            const int y = capture->nv12Data()[180*width+320];
+            minY = (std::min)(minY, y);
+            maxY = (std::max)(maxY, y);
+            const auto before = std::chrono::steady_clock::now();
+            CHECK(encoder->encodeNv12(capture->nv12Data(), 3000LL * frames, !frames, &error));
+            encodeMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-before).count();
+            ++frames;
+        }
+        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
+        CHECK(encoder->drain(1000, &error));
+        encoder->setPacketCallback({});
+        std::printf("paint+hosted %dx%d: %.2f capture FPS, %.2f encoded FPS, game luma %d..%d, %s\n",
+                    width, height, frames/seconds, packets.load()/seconds, minY, maxY, name.c_str());
+        std::printf("encode %.2f ms/frame\n", encodeMs/(std::max)(1,frames));
+        CHECK(minY >= 61 && minY <= 63 && maxY >= 72 && maxY <= 74 && packets.load() > 0);
+        CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0) && PostMessageW(b.window, WM_CLOSE, 0, 0));
+        CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
+        return 0;
+    }
+    if (paintHosted) {
+        // 独立承载进程和游戏子进程必须同时核验。仅看工作台背景成功并不代表能控制游戏。
+        UINT_PTR layer{}, canvas{};
+        CHECK(std::sscanf(line().c_str(), "hosted %llu %llu", &layer, &canvas) == 2);
+        auto source = b;
+        source.target = b.target->withHostedGame();
+        source.windowAccess = remote;
+        CHECK(source.target && source.target->gameLayer() == HWND(layer));
+        auto capture = Desktop::createPaintedWindow(source, detached, 640, 360);
+        CHECK(capture);
+        int low = 255, high = 0;
+        const auto until = GetTickCount64() + 4000;
+        // 夹具红蓝两色按 BT.709 换算的亮度分别约为 73 和 62，必须各见一次。
+        while (GetTickCount64() < until && high-low < 9) {
+            if (!capture->capture(40)) continue;
+            const int y = capture->nv12Data()[180*640+320];
+            low = (std::min)(low, y);
+            high = (std::max)(high, y);
+        }
+        std::printf("painted layer %d..%d status=%d\n", low, high, int(capture->paintStatus()));
+        CHECK(low >= 61 && low <= 63 && high >= 72 && high <= 74);
+        RECT area{};
+        CHECK(source.target->inputGameArea(area) && !IsRectEmpty(&area));
+        Session session(rtc, source, 30, 4000000);
+        CHECK(session.syncWindowState(detached));
+        Control::firstFrame(session);
+        Control::packet(session, {2,0,0,0,128,0,128,1,0,0,0});
+        Control::packet(session, {3,0,0,0,128,0,128,2,0,0,0});
+        CHECK(line() == "render-click 180 110");
+        capture.reset();
+        CHECK(!source.target->inputGameArea(area));
+        CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0) && PostMessageW(b.window, WM_CLOSE, 0, 0));
+        CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
+        return 0;
+    }
+    if (readback || paint) {
+        // 这是可选的真实窗口采集检查，只使用夹具，不启动浏览器或改变 Windows 会话状态。
+        // 不提供任何显示器适配器，验证断开 RDP 所选的窗口读回路径确实能看到按键带来的画面变化。
+        CHECK(SUCCEEDED(RoInitialize(RO_INIT_MULTITHREADED)));
+        struct Apartment { ~Apartment() { RoUninitialize(); } } apartment;
+        auto source = b;
+        source.windowReadback = true;
+        source.windowAccess = remote;
+        std::string error;
+        CHECK(!Desktop::createPaintedWindow(source, unlocked, 640, 360));
+        CHECK(!Desktop::createPaintedWindow(source, other, 640, 360));
+        CHECK(!Desktop::createPaintedWindow(b, detached, 640, 360));
+        auto capture = paint ? Desktop::createPaintedWindow(source, detached, 640, 360) : Desktop::create(source, &error);
+        if (!capture) std::fprintf(stderr, "%s\n", error.c_str());
+        CHECK(capture && capture->usesWindowReadback() && capture->width() == 640 && capture->height() == 360);
+        auto paddle = [&](int minimum) {
+            const auto until = GetTickCount64() + 4000;
+            while (GetTickCount64() < until) {
+                const auto result = capture->captureFrame(80, false, &error);
+                if (result == CaptureResult::Timeout) continue;
+                if (result != CaptureResult::Frame) return false;
+                const auto row = capture->nv12Data() + 295 * 640;
+                int x = 0;
+                while (x < 640 && row[x] < 190) ++x;
+                if (x >= minimum && x < 640) return true;
+            }
+            std::fprintf(stderr, "capture=%s status=%d\n", capture->captureMode(), int(capture->paintStatus()));
+            return false;
+        };
+        Session session(rtc, source, 30, 4000000);
+        CHECK(session.syncWindowState(detached) && paddle(40));
+        Control::firstFrame(session);
+        Control::packet(session, {5,0,0,4,'K','e','y','D'});
+        CHECK(line() == "start 40" && paddle(65));
+        CHECK(session.syncWindowState(unlocked) && line().starts_with("stop "));
+        if (paint) {
+            CHECK(PostMessageW(b.window, WM_APP + 10, TRUE, 0) && line() == "affinity-ok");
+            const auto until = GetTickCount64() + 2000;
+            while (capture->paintStatus() != WindowPaintStatus::Rejected && GetTickCount64() < until)
+                CHECK(capture->captureFrame(50) == CaptureResult::Timeout);
+            CHECK(capture->paintStatus() == WindowPaintStatus::Rejected);
+            CHECK(PostMessageW(b.window, WM_APP + 10, FALSE, 0) && line() == "affinity-ok");
+            CHECK(paddle(0));
+        }
+        CHECK(PostMessageW(a.window, WM_CLOSE, 0, 0) && PostMessageW(b.window, WM_CLOSE, 0, 0));
+        CHECK(WaitForSingleObject(process.hProcess, 3000) == WAIT_OBJECT_0);
+        return 0;
+    }
     // 句柄不再有效不能误报为需要提升；重新成功绑定时必须清空旧错误。
     auto binding = WindowTarget::BindError::NeedsAdministrator;
     CHECK(!WindowTarget::bind(GetDesktopWindow(), &binding));
@@ -398,6 +843,86 @@ int wmain(int argc, wchar_t** argv) {
     auto released = line();
     CHECK(released.starts_with("stop ") && released != "stop 40");
     CHECK(SetWindowPos(b.window, nullptr, 75, 90, 800, 480, SWP_NOACTIVATE | SWP_NOZORDER));
+    CHECK(!editorSession.syncWindowState(locked));
+    // 模拟锁屏、锁屏中重连和解锁。旧首帧不能放行消息，已按下的键必须先向原窗口释放。
+    {
+        auto grant = b;
+        grant.windowAccess = lockOnly;
+        Session allowed(rtc, grant, 60, 4000000);
+        Control::firstFrame(allowed);
+        Control::packet(allowed, {5,0,0,4,'K','e','y','D'});
+        CHECK(line().starts_with("start "));
+        CHECK(allowed.syncWindowState(locked) && line().starts_with("stop "));
+        click(allowed, 1);
+        CHECK(PostMessageW(b.window, WM_APP + 3, TRUE, 0) && line() == "enabled");
+        Control::firstFrame(allowed);
+        CHECK(allowed.syncWindowState(locked));
+        click(allowed, 3);
+        CHECK(line() == "click 400 240");
+        Control::silentFor(allowed, 3100);
+        CHECK(allowed.syncWindowState(locked) && allowed.stats->refreshWindow.load());
+        click(allowed, 5);
+        CHECK(PostMessageW(b.window, WM_APP + 3, TRUE, 0) && line() == "enabled");
+        allowed.stats->windowFrameAt = GetTickCount64();
+        CHECK(allowed.syncWindowState(locked));
+        Control::packet(allowed, {5,0,0,4,'K','e','y','D'});
+        CHECK(line().starts_with("start "));
+        CHECK(allowed.syncWindowState(unlocked) && line().starts_with("stop "));
+        click(allowed, 7);
+        CHECK(PostMessageW(b.window, WM_APP + 3, TRUE, 0) && line() == "enabled");
+        Session reconnect(rtc, grant, 60, 4000000);
+        CHECK(reconnect.syncWindowState(locked));
+        Control::silentFor(reconnect, 8100);
+        CHECK(!reconnect.syncWindowState(locked));
+        CHECK(!reconnect.syncWindowState(detached));
+    }
+    {
+        // 已锁屏再断开 RDP、重新连接到锁屏、回到原桌面都必须换代，不允许缓存旧帧放开输入。
+        auto grant = b;
+        grant.windowAccess = remote;
+        Session session(rtc, grant, 30, 4000000);
+        CHECK(session.syncWindowState(locked));
+        Control::firstFrame(session);
+        Control::packet(session, {5,0,0,4,'K','e','y','D'});
+        CHECK(line().starts_with("start "));
+        CHECK(session.syncWindowState(detached) && line().starts_with("stop "));
+        click(session, 1);
+        CHECK(PostMessageW(b.window, WM_APP + 3, TRUE, 0) && line() == "enabled");
+        Control::firstFrame(session);
+        CHECK(session.syncWindowState(detachedOpen));
+        // 模拟 WGC 等不到帧时的换代：切换中释放按键，空白帧和迟到的编码回调不得放行输入。
+        Control::packet(session, {5,0,0,4,'K','e','y','D'});
+        CHECK(line().starts_with("start "));
+        ++session.stats->windowGeneration;
+        session.stats->windowPaint = WindowPaintStatus::Waiting;
+        CHECK(session.syncWindowState(detachedOpen) && line().starts_with("stop "));
+        click(session, 3);
+        session.stats->windowPaint = WindowPaintStatus::GameEmpty;
+        Control::firstFrame(session);
+        click(session, 5);
+        CHECK(PostMessageW(b.window, WM_APP + 3, TRUE, 0) && line() == "enabled");
+        session.stats->windowPaint = WindowPaintStatus::Ready;
+        // 连接已建立时 Waiting 会暂停输入，不能只改绘制标记就恢复；须有真实到帧并完成巡检。
+        click(session, 6);
+        CHECK(PostMessageW(b.window, WM_APP + 3, TRUE, 0) && line() == "enabled");
+        session.stats->windowFrameAt = GetTickCount64();
+        CHECK(session.syncWindowState(detachedOpen));
+        click(session, 7);
+        CHECK(line() == "click 400 240");
+        CHECK(session.syncWindowState(locked));
+        click(session, 9);
+        CHECK(PostMessageW(b.window, WM_APP + 3, TRUE, 0) && line() == "enabled");
+        CHECK(session.syncWindowState(unlocked));
+        Control::firstFrame(session);
+        Control::packet(session, {5,0,0,4,'K','e','y','D'});
+        CHECK(line().starts_with("start "));
+        CHECK(session.syncWindowState(detachedOpen) && line().starts_with("stop "));
+        Session reconnect(rtc, grant, 30, 4000000);
+        CHECK(reconnect.syncWindowState(detached));
+        Control::silentFor(reconnect, 8100);
+        CHECK(!reconnect.syncWindowState(detached));
+        CHECK(!reconnect.syncWindowState(other));
+    }
     Session next(rtc, b, 60, 4000000);
     Control::firstFrame(next);
     click(next, 3);

@@ -159,11 +159,18 @@ const ready = `(() => {
 })()`;
 
 test('real DataChannel loss recovers input while RTP stays connected', { timeout: 45000 }, async (t) => {
+  // 与 Python 入口一致：Windows 日常账户不自动创建新的 Chromium 配置或启动浏览器。
+  const windows = process.platform === 'win32';
+  if (windows && process.env.TAILREMOTE_ISOLATED_BROWSER_TESTS !== '1') {
+    return t.skip('Windows 浏览器测试可能锁定登录账户，仅允许在隔离测试环境中显式启用。');
+  }
   const chrome = findChrome();
   const server = await startServer();
   const profile = await mkdtemp(path.join(tmpdir(), 'tailremote-dc-'));
   const proc = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run',
     '--no-default-browser-check', '--autoplay-policy=no-user-gesture-required',
+    // Chromium 问题 541310282：隔离环境也不启用可能触发系统空密码检测的自动填充功能。
+    ...(windows ? ['--disable-features=AutofillAiWalletPrivatePasses,AutofillAmbientAutofill'] : []),
     '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
   let cdp;
   try {

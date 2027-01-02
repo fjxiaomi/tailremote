@@ -430,7 +430,8 @@ inline constexpr const wchar_t* kProtectedInstallFileSddl =
 
 inline bool applyProtectedInstallSecurity(const std::wstring& path,
                                           bool expectDirectory,
-                                          DWORD* winErrOut = nullptr) {
+                                          DWORD* winErrOut = nullptr,
+                                          bool localServiceRead = false) {
     if (winErrOut) *winErrOut = 0;
     if (path.empty() || isPathOrAncestorReparsePoint(path)) {
         if (winErrOut) *winErrOut = ERROR_ACCESS_DENIED;
@@ -440,7 +441,9 @@ inline bool applyProtectedInstallSecurity(const std::wstring& path,
     enableProcessPrivilege(SE_TAKE_OWNERSHIP_NAME);
     enableProcessPrivilege(SE_RESTORE_NAME);
 
-    const wchar_t* sddl = expectDirectory ? kProtectedInstallDirSddl : kProtectedInstallFileSddl;
+    // 按需服务不依赖本机 Users 组的成员关系；只额外授予 LocalService 读取和执行权限。
+    const wchar_t* sddl = expectDirectory ? kProtectedInstallDirSddl : localServiceRead ?
+        L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)(A;;0x1200a9;;;LS)" : kProtectedInstallFileSddl;
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
         if (winErrOut) *winErrOut = GetLastError();

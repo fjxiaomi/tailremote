@@ -1,7 +1,9 @@
 #pragma once
 #include <windows.h>
 #include <wtsapi32.h>
+#include "WindowAccess.h"
 #include <string>
+#include <optional>
 
 namespace tv {
 
@@ -137,19 +139,70 @@ inline bool syncThreadInputDesktop() {
     return syncThreadInputDesktopDetailed().changed;
 }
 
-// Returns true only when Windows explicitly reports the host process's session is locked.
-inline bool isCurrentProcessSessionLocked() {
+// 只查询当前进程所在的登录会话，不枚举其他用户，也不把断开连接当成解锁。
+struct ProcessSessionState {
+    LONG flags = -1;
+    WTS_CONNECTSTATE_CLASS connection = WTSDown;
+    DWORD id = 0;
+    bool console = false;
+    // 同一个会话号在注销后可以复用；恢复检查还必须匹配本次 Windows 登录时间。
+    LONGLONG logonTime = 0;
+
+    bool locked() const { return flags == WTS_SESSIONSTATE_LOCK; }
+
+    WindowSessionMode windowMode(WindowAccess access) const {
+        using Mode = WindowSessionMode;
+        if (!id || id == WTS_CURRENT_SESSION || (access.rdpSessionId && access.rdpSessionId != id) ||
+            (!locked() && flags != WTS_SESSIONSTATE_UNLOCK)) return Mode::Unavailable;
+        if (connection == WTSActive && !locked()) return Mode::Interactive;
+        if (!access.allowLocked) return Mode::Unavailable;
+        if (connection == WTSActive || (connection == WTSDisconnected && console && locked()))
+            return Mode::Locked;
+        // RDP 断开时 SessionFlags 可能仍为 UNLOCK。仅放行已在该 RDP 会话内授权的窗口。
+        if (connection == WTSDisconnected && !console && access.rdpSessionId == id)
+            return Mode::RdpDisconnected;
+        return Mode::Unavailable;
+    }
+};
+
+inline ProcessSessionState currentProcessSessionState() {
     WTSINFOEXW* info = nullptr;
     DWORD bytes = 0;
     if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx,
-                                     reinterpret_cast<LPWSTR*>(&info), &bytes) || !info) {
-        return false;
+                                     reinterpret_cast<LPWSTR*>(&info), &bytes) || !info) return {};
+    ProcessSessionState state;
+    if (bytes >= sizeof(WTSINFOEXW) && info->Level == 1) {
+        const auto& session = info->Data.WTSInfoExLevel1;
+        state = {session.SessionFlags, session.SessionState, session.SessionId,
+                 session.SessionState == WTSDisconnected && session.SessionId == WTSGetActiveConsoleSessionId(),
+                 session.LogonTime.QuadPart};
     }
-    const bool locked = bytes >= sizeof(WTSINFOEXW) &&
-                        info->Level == 1 &&
-                        info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK;
     WTSFreeMemory(info);
-    return locked;
+    return state;
+}
+
+// 无法读取客户端协议与明确报告物理控制台是两种状态，不能把查询失败解释为协议 0。
+inline std::optional<USHORT> currentClientProtocol() {
+    USHORT* protocol = nullptr;
+    DWORD bytes = 0;
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSClientProtocolType,
+                                     reinterpret_cast<LPWSTR*>(&protocol), &bytes) || !protocol) return {};
+    std::optional<USHORT> result;
+    if (bytes >= sizeof(USHORT)) result = *protocol;
+    WTSFreeMemory(protocol);
+    return result;
+}
+
+// 仅在本机配置共享时确认协议，断开后不再依赖可能已消失的客户端信息。
+inline DWORD activeRdpSessionId() {
+    const auto state = currentProcessSessionState();
+    return state.windowMode({}) == WindowSessionMode::Interactive && currentClientProtocol() == WTS_PROTOCOL_TYPE_RDP
+           ? state.id : 0;
+}
+
+// 完整桌面版仍只在 Windows 明确报告锁屏时返回真，不沿用应用共享的授权规则。
+inline bool isCurrentProcessSessionLocked() {
+    return currentProcessSessionState().locked();
 }
 
 } // namespace tv

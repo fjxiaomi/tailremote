@@ -1,4 +1,6 @@
 #include "WindowTarget.h"
+#include "DesktopSync.h"
+#include "../recovery/CurtainLayer.h"
 #include <dwmapi.h>
 #include <objbase.h>
 
@@ -33,13 +35,31 @@ std::shared_ptr<WindowTarget> WindowTarget::bind(HWND window, BindError* error) 
     return pin(window, nullptr, error);
 }
 
-std::shared_ptr<WindowTarget> WindowTarget::pin(HWND window, HWND parent, BindError* error, const Identity* existing) {
+std::shared_ptr<WindowTarget> WindowTarget::bindForShare(HWND window, BindError* error) {
+    return pin(window, nullptr, error, nullptr, true);
+}
+
+bool WindowTarget::negotiationBounds(RECT& bounds) const {
+    if (frame(bounds)) return true;
+    if (parent_ || !valid() || !IsWindowVisible(window_) || !IsIconic(window_)) return false;
+    WINDOWPLACEMENT placement{sizeof(placement)};
+    if (!GetWindowPlacement(window_, &placement) || !valid()) return false;
+    bounds = placement.rcNormalPosition;
+    const auto w = int64_t(bounds.right) - bounds.left, h = int64_t(bounds.bottom) - bounds.top;
+    return w >= 2 && h >= 2 && w <= 16384 && h <= 16384;
+}
+
+std::shared_ptr<WindowTarget> WindowTarget::pin(HWND window, HWND parent, BindError* error,
+                                                const Identity* existing, bool allowMinimized) {
     if (error) *error = BindError::Unavailable;
     DWORD pid = 0;
-    if (!window || !GetWindowThreadProcessId(window, &pid) || pid == GetCurrentProcessId() ||
+    if (!window || localApproval(window) || !GetWindowThreadProcessId(window, &pid) || pid == GetCurrentProcessId() ||
         window == GetDesktopWindow() || window == GetShellWindow() || GetAncestor(window, GA_ROOT) != (parent ? parent : window) ||
         (parent && GetParent(window) != parent) ||
-        !IsWindowVisible(window) || IsIconic(window)) return {};
+        !IsWindowVisible(window) || (!allowMinimized && IsIconic(window))) return {};
+    // 独立监护进程的隐私窗口不是可授权应用；即使有人直接传入 HWND 也不得绑定或采集。
+    wchar_t type[128]{};
+    if (!GetClassNameW(window, type, ARRAYSIZE(type)) || _wcsicmp(type, recovery::curtainClass) == 0) return {};
     HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (!process) {
         if (error) *error = accessError(pid, GetLastError());
@@ -66,7 +86,9 @@ std::shared_ptr<WindowTarget> WindowTarget::pin(HWND window, HWND parent, BindEr
     }
     target->ownsMarker_ = true;
     // 子窗口不支持 DWM 扩展边框查询，子窗口区域在组合授权中与承载窗口客户区核对。
-    if (parent ? !target->valid() : !target->frame(bounds)) {
+    const bool usable = parent ? target->valid() :
+        (allowMinimized ? target->negotiationBounds(bounds) : target->frame(bounds));
+    if (!usable) {
         if (error && target->valid() && !IsIconic(window) && IsWindowVisible(window)) *error = BindError::NoFrame;
         return {};
     }
@@ -95,7 +117,7 @@ WindowTarget::~WindowTarget() {
 
 bool WindowTarget::valid() const {
     DWORD pid = 0;
-    return WaitForSingleObject(process_, 0) == WAIT_TIMEOUT && GetWindowThreadProcessId(window_, &pid) &&
+    return !localApproval(window_) && WaitForSingleObject(process_, 0) == WAIT_TIMEOUT && GetWindowThreadProcessId(window_, &pid) &&
         pid == pid_ && GetAncestor(window_, GA_ROOT) == (parent_ ? parent_ : window_) &&
         (!parent_ || GetParent(window_) == parent_) && GetPropW(window_, marker_.c_str()) == HANDLE(1) &&
         (!layer_ || (layer_->valid() && game_ && game_->valid()));
@@ -151,9 +173,17 @@ bool WindowTarget::usesWinit() const {
     return found;
 }
 
+bool WindowTarget::visualBounds(HWND window, RECT& bounds) {
+    if (!window || !IsWindowVisible(window) || IsIconic(window)) return false;
+    if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds))) &&
+        bounds.right - bounds.left >= 2 && bounds.bottom - bounds.top >= 2) return true;
+    // 断开 RDP 后 DWM 可能不再提供扩展边框。离屏绘制和命中测试须同时使用原窗口外框，
+    // 不能在正常桌面上将含透明边缘的外框误用作 WGC 尺寸。
+    return currentProcessSessionState().connection == WTSDisconnected && GetWindowRect(window, &bounds) &&
+           bounds.right - bounds.left >= 2 && bounds.bottom - bounds.top >= 2;
+}
+
 bool WindowTarget::frame(RECT& bounds) const {
-    return valid() && IsWindowVisible(window_) && !IsIconic(window_) &&
-        SUCCEEDED(DwmGetWindowAttribute(window_, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds))) &&
-        bounds.right - bounds.left >= 2 && bounds.bottom - bounds.top >= 2;
+    return valid() && visualBounds(window_, bounds);
 }
 }

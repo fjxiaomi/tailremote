@@ -11,9 +11,18 @@ struct WindowMenu;
 // 一次本地授权只对应已确认的窗口实例，窗口销毁后禁止自动跟随同名程序或复用的句柄。
 class WindowTarget final {
 public:
+    // 机主确认窗口及其所有附属对话框是本机授权边界，不得在另一个共享面板中作为应用添加。
+    static constexpr wchar_t localOnly[] = L"TailRemote.Apps.LocalApproval";
+    static bool localApproval(HWND window) {
+        return window && (GetPropW(window, localOnly) || GetPropW(GetAncestor(window, GA_ROOTOWNER), localOnly));
+    }
     // 只有确认目标以管理员权限运行、当前进程未提升且 Windows 拒绝访问时，才提示权限不匹配。
     enum class BindError { None, Unavailable, AccessDenied, NeedsAdministrator, NoFrame };
     static std::shared_ptr<WindowTarget> bind(HWND window, BindError* error = nullptr);
+    // 仅供本机选择共享主窗口，不允许把隐藏窗口、菜单或最小化的游戏子层当作候选。
+    static std::shared_ptr<WindowTarget> bindForShare(HWND window, BindError* error = nullptr);
+    // 协商期间只读原始尺寸，不激活窗口。最小化时的估计值绝不能用作实际点击坐标。
+    bool negotiationBounds(RECT& bounds) const;
     // 面板持有窗口标记的所有权。工作进程借用原实例，不能按标题重选；跟随权限仅由本机授予。
     struct Identity { HWND window{}; DWORD pid{}; wchar_t marker[64]{}; };
     struct Binding { Identity main, layer, game; bool follow = false; };
@@ -60,13 +69,14 @@ public:
     bool hasEmbeddedSurface() const;
     // 仅识别主窗口所属线程的事件框架，不赋予辅助窗口任何输入或画面权限。
     bool usesWinit() const;
-    // 返回与 WGC 对齐的物理像素外框，不能用含透明缩放边缘的普通窗口矩形替代。
+    // 统一输入和两种窗口采集的物理外框，几何查询本身不能替代窗口授权或归属验证。
+    static bool visualBounds(HWND window, RECT& bounds);
     bool frame(RECT& bounds) const;
 private:
     WindowTarget(HWND window, DWORD pid, HANDLE process) : window_(window), pid_(pid), process_(process) {}
     // 只有显式组合授权才能绑定一个直接子窗口，不能从浏览器传入任意子窗口句柄。
     static std::shared_ptr<WindowTarget> pin(HWND window, HWND parent, BindError* error,
-                                             const Identity* existing = nullptr);
+                                             const Identity* existing = nullptr, bool allowMinimized = false);
     bool follow_ = false; // 仅根授权使用；没有活动游戏时仍能控制原工作台。
     bool linked_ = false; // 跟随模式下的客户端还须实时满足工作台提供的承载关系。
     std::shared_ptr<WindowTarget> current_; // 由 layoutMutex_ 保护，不指向根授权自己。

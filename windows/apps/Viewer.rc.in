@@ -5,3 +5,4 @@
 205 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/../web/presentation-watchdog.js"
 206 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/../web/codec.js"
 207 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/../web/rtc-stats.js"
+208 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/apps/viewer/owner-device.js"

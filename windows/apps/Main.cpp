@@ -1,5 +1,7 @@
 #include "ShareWorker.h"
 #include "Launcher.h"
+#include "guard/GuardClient.h"
+#include "media/DesktopSync.h"
 #include <ws2tcpip.h>
 #include <roapi.h>
 #include <charconv>
@@ -17,7 +19,7 @@ BOOL WINAPI onClose(DWORD signal) {
 BOOL CALLBACK listWindow(HWND hwnd, LPARAM) {
     wchar_t title[512];
     DWORD pid = 0;
-    if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || !GetWindowTextW(hwnd, title, 512) ||
+    if (!IsWindowVisible(hwnd) || tv::WindowTarget::localApproval(hwnd) || !GetWindowTextW(hwnd, title, 512) ||
         !GetWindowThreadProcessId(hwnd, &pid) || hwnd == GetShellWindow() || pid == GetCurrentProcessId()) return TRUE;
     char text[2048]{};
     WideCharToMultiByte(CP_UTF8, 0, title, -1, text, sizeof(text), nullptr, nullptr);
@@ -69,7 +71,12 @@ int serve(int argc, char** argv) {
     tv::apps::AppServer server;
     bool any = false;
     for (int i = 1; i < argc; i += 2) {
-        const std::string_view key(argv[i]);
+        std::string_view key(argv[i]);
+        // 后缀只修饰当前共享项，允许同一进程中的其他窗口继续采用默认锁屏策略。
+        constexpr std::string_view rdpSuffix = "-rdp", lockedSuffix = "-locked";
+        const bool rdp = key.starts_with("--share") && key.ends_with(rdpSuffix);
+        const bool locked = key.starts_with("--share") && key.ends_with(lockedSuffix);
+        if (rdp || locked) key.remove_suffix(rdp ? rdpSuffix.size() : lockedSuffix.size());
         if (i + 1 >= argc) return 1;
         const std::string value(argv[i+1]);
         if (key == "--bind") {
@@ -86,7 +93,7 @@ int serve(int argc, char** argv) {
             const auto window = reinterpret_cast<HWND>(handle);
             // 输入密码期间句柄可能被复用，先固定窗口实例再展示标题并授权。
             tv::WindowTarget::BindError error{};
-            auto target = tv::WindowTarget::bind(window, &error);
+            auto target = tv::WindowTarget::bindForShare(window, &error);
             if (!target) { std::fprintf(stderr, "%s\n", tv::apps::bindErrorMessage(error)); return 2; }
             // 普通共享不隐式扩大范围；明确要求组合共享时也不静默退回空白工作台。
             if (key == "--share-workbench") {
@@ -98,11 +105,18 @@ int serve(int argc, char** argv) {
                 if (!target) { std::fprintf(stderr, "未能绑定工作台内可见的托管游戏窗口。\n"); return 2; }
                 std::fprintf(stderr, "同时共享并控制托管游戏（进程 %lu）。\n", target->gamePid());
             }
+            const tv::WindowAccess access{rdp || locked, rdp ? tv::activeRdpSessionId() : 0};
+            if (rdp && !access.rdpSessionId) {
+                std::fprintf(stderr, "-rdp 只能在已连接且已解锁的远程桌面内授权。\n");
+                return 2;
+            }
+            if (rdp) std::fprintf(stderr, "[%s] 实验功能：锁屏或断开原 RDP 后仍允许持码者查看和控制此应用。\n", id.c_str());
+            else if (locked) std::fprintf(stderr, "[%s] 实验功能：锁屏后持码者仍可连接和操作此应用。\n", id.c_str());
             listWindow(window, 0);
             std::fflush(stdout);
             std::fprintf(stderr, "[%s] 请输入授权码（8 至 128 个 UTF-8 字节）：", id.c_str());
             std::string code;
-            const bool ok = readCode(code) && server.add(id, std::move(target), code);
+            const bool ok = readCode(code) && server.add(id, std::move(target), code, access);
             SecureZeroMemory(code.data(), code.size());
             if (!ok) { std::fprintf(stderr, "共享失败，请检查授权码、别名、窗口句柄和进程权限。\n"); return 2; }
             any = true;
@@ -114,6 +128,11 @@ int serve(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // 提权副本只执行固定组件的安装或卸载，不能复用管理员令牌启动面板及共享服务。
+    if (argc == 2 && (std::string_view(argv[1]) == "--install-apps-guard" || std::string_view(argv[1]) == "--remove-apps-guard")) {
+        FreeConsole();
+        return tv::apps::guard::setupFromResource(std::string_view(argv[1]) == "--install-apps-guard");
+    }
     // 内部工作入口只接受本轮面板继承的匿名映射，命令行不携带任何授权信息。
     if (argc == 3 && std::string_view(argv[1]) == "--share-worker") {
         UINT_PTR mapping = 0;
@@ -132,7 +151,7 @@ int main(int argc, char** argv) {
     SetConsoleCtrlHandler(onClose, TRUE);
     const HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
     const int result = SUCCEEDED(hr) ? serve(argc, argv) : 2;
-    if (result == 1) std::puts("TailRemote.Apps.exe --list\nTailRemote.Apps.exe [--bind IPv4] [--port 7450] --share editor=HWND [--share-game fixed=HWND | --share-workbench workbench=HWND ...]");
+    if (result == 1) std::puts("TailRemote.Apps.exe --list\nTailRemote.Apps.exe [--bind IPv4] [--port 7450] --share editor=HWND [--share-game fixed=HWND | --share-workbench workbench=HWND ...]\n可在单项 --share、--share-game、--share-workbench 后加 -locked 允许锁屏控制，或加 -rdp 允许锁屏和原远程桌面断开后控制（实验）。");
     if (SUCCEEDED(hr)) RoUninitialize();
     if (previous) SetConsoleOutputCP(previous);
     return result;

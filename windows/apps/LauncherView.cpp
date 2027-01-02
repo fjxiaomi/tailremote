@@ -20,7 +20,7 @@ constexpr COLORREF rgb(UINT32 c) { return RGB(c >> 16, (c >> 8) & 255, c & 255);
 struct Field { int id, x, y, w; };
 constexpr Field edits[] = {{IDC_ALIAS,46,242,144}, {IDC_CODE,204,242,212}, {IDC_PORT,322,462,94},
                            {IDC_LINK,476,424,286}, {IDC_FINGERPRINT,476,501,398}};
-constexpr int actions[] = {IDC_RESCAN, IDC_ADD, IDC_REMOVE, IDC_TOGGLE, IDC_COPYLINK, IDC_OPEN_ADMIN};
+constexpr int actions[] = {IDC_RESCAN, IDC_ADD, IDC_REMOVE, IDC_TOGGLE, IDC_COPYLINK, IDC_OPEN_ADMIN, IDC_RECOVERY_CHECK};
 bool combo(int id) { return id == IDC_WINDOWS || id == IDC_ADDRESS; }
 std::wstring caption(HWND window) {
     std::wstring text(GetWindowTextLengthW(window) + 1, L'\0');
@@ -94,7 +94,7 @@ void LauncherView::layout(UINT dpi, const RECT* suggested) {
     const HFONT old = font_, oldSmall = smallFont_;
     font_ = makeFont(14);
     smallFont_ = makeFont(13);
-    for (int id = IDC_WINDOWS; id <= IDC_OPEN_ADMIN; ++id) {
+    for (int id = IDC_WINDOWS; id <= IDC_RECOVERY_CHECK; ++id) {
         const auto f = id == IDC_NOTICE || id == IDC_FINGERPRINT || id == IDC_LINK ? smallFont_ : font_;
         SendMessageW(control(id), WM_SETFONT, WPARAM(f), FALSE);
     }
@@ -103,9 +103,11 @@ void LauncherView::layout(UINT dpi, const RECT* suggested) {
     auto place = [&](int id, int x, int y, int cw, int ch) {
         MoveWindow(control(id), px(x), px(y), px(x+cw)-px(x), px(y+ch)-px(y), FALSE);
     };
+    place(IDC_RECOVERY_CHECK, 618, 21, 122, 42);
     place(IDC_TOGGLE, 754, 21, 142, 42);
     place(IDC_RESCAN, 344, 99, 72, 32);
-    place(IDC_ADD, 46, 302, 370, 41);
+    place(IDC_ALLOW_LOCKED, 46, 302, 192, 41);
+    place(IDC_ADD, 246, 302, 170, 41);
     place(IDC_OPEN_ADMIN, 46, 302, 370, 41);
     place(IDC_REMOVE, 800, 99, 74, 32);
     place(IDC_COPYLINK, 772, 424, 102, 40);
@@ -141,6 +143,17 @@ void LauncherView::update(size_t count, Phase phase) {
     phase_ = phase;
     layoutList();
     RedrawWindow(dialog_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+void LauncherView::setControlled(size_t row, bool controlled) {
+    // 使用列表项自身的数据保存图标状态；删除行时状态随行移除，不用重新匹配别名。
+    HWND list = control(IDC_SHARES);
+    const LPARAM state = controlled ? 1 : 0;
+    if (SendMessageW(list, LB_GETITEMDATA, row, 0) == state) return;
+    SendMessageW(list, LB_SETITEMDATA, row, state);
+    RECT bounds{};
+    if (SendMessageW(list, LB_GETITEMRECT, row, LPARAM(&bounds)) != LB_ERR)
+        InvalidateRect(list, &bounds, FALSE);
 }
 
 void LauncherView::setWarning(bool warn) {
@@ -213,6 +226,13 @@ void LauncherView::icon(Icon kind, float x, float y, UINT32 color) {
     switch (kind) {
     case Icon::Window:
         frame(1.5f,3,17,14,2.5f); seg(2,7,18,7); seg(6.5f,7,6.5f,16); break;
+    case Icon::Controlled:
+        // 绿色底上的显示器与指针，轮廓也与未连接的窗口图标区分。
+        frame(1,2,17,12,2); seg(7,14,7,18); seg(4,18,10,18);
+        box(x+9,y+7,11,9,0,green);
+        polygon({{x+10,y+7},{x+20,y+11},{x+16,y+12.5f},{x+20,y+16.5f},
+                 {x+18,y+18.5f},{x+14,y+14.5f},{x+12.5f,y+18}},color);
+        break;
     case Icon::List:
         for (int i : {4,10,16}) { dot(x+3,y+i,1.35f,color); seg(7,float(i),18,float(i)); } break;
     case Icon::Network:
@@ -363,7 +383,7 @@ void LauncherView::drawControl(HWND child, HDC dc) {
                                           (SendMessageW(child,BM_GETSTATE,0,0) & BST_PUSHED) != 0);
     if (!begin(dc,bounds)) return;
     const float w = bounds.right / scale_, h = bounds.bottom / scale_;
-    target_->Clear(ColorF(id == IDC_TOGGLE ? page : white));
+    target_->Clear(ColorF((id == IDC_TOGGLE || id == IDC_RECOVERY_CHECK) ? page : white));
     if (field) {
         box(0,0,w,h,9,enabled ? white : 0xf7f9fc,pressed || focused ? blue : hover ? 0x90abf5 : lineColor);
         label(title,13,0,w-47,h,Font::Body,prompt || !enabled ? muted : inkColor);
@@ -373,7 +393,7 @@ void LauncherView::drawControl(HWND child, HDC dc) {
         const bool stop = id == IDC_TOGGLE && phase_ != Phase::Idle;
         const bool primary = (id == IDC_TOGGLE && !stop) || (id == IDC_ADD && !count_) || id == IDC_COPYLINK;
         const bool textOnly = id == IDC_REMOVE || id == IDC_RESCAN;
-        const auto glyph = id == IDC_OPEN_ADMIN ? Icon::Shield : id == IDC_RESCAN ? Icon::Refresh : id == IDC_ADD ? Icon::Plus :
+        const auto glyph = (id == IDC_OPEN_ADMIN || id == IDC_RECOVERY_CHECK) ? Icon::Shield : id == IDC_RESCAN ? Icon::Refresh : id == IDC_ADD ? Icon::Plus :
                            id == IDC_REMOVE ? Icon::Trash : id == IDC_COPYLINK ? Icon::Copy : stop ? Icon::Stop : Icon::Play;
         UINT32 fill = white, text = blueDeep;
         if (!enabled) {
@@ -414,8 +434,13 @@ void LauncherView::drawRow(const DRAWITEMSTRUCT& item) {
     const bool selected = item.itemState & ODS_SELECTED;
     target_->Clear(ColorF(white));
     if (selected) box(1,2,w-2,56,10,0xeff5ff,(item.itemState & ODS_FOCUS) ? blue : 0xc8d9ff);
-    box(13,12,36,36,10,selected ? white : 0xf0f4fb);
-    icon(Icon::Window,21,20,selected ? blue : muted);
+    if (phase_ == Phase::Live && item.itemData) {
+        box(13,12,36,36,10,green);
+        icon(Icon::Controlled,21,20,white);
+    } else {
+        box(13,12,36,36,10,selected ? white : 0xf0f4fb);
+        icon(Icon::Window,21,20,selected ? blue : muted);
+    }
     label(alias,61,7,w-105,22,Font::Strong,selected ? blueDeep : inkColor);
     label(name,61,30,w-105,22,Font::Small,muted);
     if (selected) icon(Icon::Check,w-34,20,blue);

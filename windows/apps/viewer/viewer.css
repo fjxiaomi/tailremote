@@ -34,7 +34,7 @@ svg {
   stroke: currentColor; stroke-width: 1.8; fill: none;
   stroke-linecap: round; stroke-linejoin: round;
 }
-#login {
+#login, #recovery {
   width: min(428px, 100%);
   min-width: 0;
   padding: 34px 36px 26px;
@@ -47,7 +47,16 @@ svg {
 .brand { font-size: 17px; font-weight: 700; letter-spacing: -.4px }
 .mark { width: 38px; height: 38px; padding: 3px; border-radius: 11px; color: white; background: var(--accent) }
 h1 { font-size: 25px; line-height: 1.4; margin: 30px 0 6px; overflow-wrap: anywhere }
-#app { color: #2254da }
+#app, #recoveryApp { color: #2254da }
+#recovery h1 { margin: 16px 0 10px; font-size: 22px }
+#recoveryReason { color: #943849; font-size: 15px }
+.recoveryGuide { border-radius: 12px; padding: 16px; margin: 20px 0; background: #f0f5ff }
+.recoveryGuide p { font-size: 14px; margin-top: 6px; color: #435571 }
+#recovery button { display: block; width: 100%; min-height: 46px }
+#deviceProof { color: #204dc4; background: #edf3ff; margin-bottom: 10px }
+#deviceResult { font-size: 14px; color: #435571; margin-bottom: 14px }
+#retryApp { background: var(--accent); color: white }
+#cancelRecovery { margin-top: 6px; color: #465874; background: transparent }
 .hint, .security, #status { color: var(--muted); font-size: 14px }
 label { display: block; margin: 26px 0 8px; font-size: 14px; font-weight: 600 }
 .entry { position: relative; color: var(--muted) }
@@ -55,13 +64,35 @@ label { display: block; margin: 26px 0 8px; font-size: 14px; font-weight: 600 }
 #code { width: 100%; height: 48px; padding-left: 44px; border-color: #d7dfec; color: #18243c }
 #code::placeholder { color: #8994a8 }
 #code:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px #e5edff }
-#join, #composer button:first-of-type { color: white; background: var(--accent) }
+#join, #takeover [value="confirm"], #composer button:first-of-type { color: white; background: var(--accent) }
 #join { margin-top: 18px; width: 100%; justify-content: center; height: 48px }
-#join:hover, #composer button:first-of-type:hover { background: #2254da }
+#join:hover, #takeover [value="confirm"]:hover, #composer button:first-of-type:hover { background: #2254da }
 #status:not(:empty) { margin-top: 14px; color: #b43549 }
 #join:disabled + #status { color: var(--muted) }
 .security { justify-content: center; gap: 7px; border-top: 1px solid #e6ecf6; margin-top: 26px; padding-top: 20px; font-size: 13px }
 .security svg { color: var(--accent); width: 18px; height: 18px }
+
+:is(#takeover, #deviceDialog) {
+  width: min(380px, 100% - 32px); padding: 24px; border: 0; border-radius: 18px;
+  color: inherit; background: white; box-shadow: 0 20px 60px #12234438;
+}
+:is(#takeover, #deviceDialog)::backdrop { background: #101e3966 }
+:is(#takeover, #deviceDialog) h2 { margin: 0 0 10px; font-size: 20px; overflow-wrap: anywhere }
+:is(#takeover, #deviceDialog) p { color: var(--muted); font-size: 15px }
+:is(#takeover, #deviceDialog) .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 24px }
+:is(#takeover, #deviceDialog) [value="cancel"] { color: inherit; background: #eef2f9 }
+:is(#takeover, #deviceDialog) [value="cancel"]:hover { background: #e2e8f2 }
+
+#deviceDialog h2 { margin-top: 12px }
+#deviceDialog .brand { font-size: 14px; color: #315dd6 }
+#deviceTag {
+  display: block; margin-block: 16px; padding: 12px 4px;
+  text-align: center; background: #eff4ff; border-radius: 12px; color: #1c4ed3;
+  font: 600 clamp(16px, 5vw, 23px)/1.5 ui-monospace, Consolas, monospace;
+  letter-spacing: .04em; white-space: nowrap;
+}
+#deviceAccept { color: white; background: var(--accent) }
+#deviceBack { color: #344362; background: #eef2f9 }
 
 /* 播放时保留深色背景，工具栏独占一行，不遮挡远程应用或改变输入坐标。 */
 #stage {
@@ -70,9 +101,10 @@ label { display: block; margin: 26px 0 8px; font-size: 14px; font-weight: 600 }
   background: #0b101c; color: #eef3ff; color-scheme: dark;
   user-select: none;
 }
+/* WebKit 可能按整个舞台计算 100% 高度。让两层只铺满第一行，画面与触控坐标共用同一矩形。 */
 video, #presentation {
-  grid-area: 1 / 1; display: block; object-fit: contain; min-width: 0; min-height: 0;
-  width: 100%; height: 100%; outline: none !important; touch-action: none;
+  grid-area: 1 / 1; place-self: stretch; min-width: 0; min-height: 0;
+  display: block; object-fit: contain; outline: none !important; touch-action: none;
 }
 /* 手机兼容层与原视频共用同一显示区域，触控始终由下面的视频接收。 */
 #presentation { pointer-events: none }
@@ -83,8 +115,12 @@ video, #presentation {
   transform: translate(-50%, -50%); animation: point-fade .65s ease-out both;
 }
 @keyframes point-fade { 0%, 48% { opacity: 1 } 100% { opacity: 0 } }
+#windowRestore {
+  grid-area: 1 / 1; place-self: stretch; z-index: 3; display: grid; place-items: center;
+  background: #0d1525f5; color: #fff; font-size: 1rem; text-align: center; padding: 1rem;
+}
 #stage #resume { grid-area: 1 / 1; place-self: center; z-index: 1; padding: 12px 24px; background: var(--accent) }
-nav { grid-area: 2 / 1 }
+nav { grid-area: 2 / 1; z-index: 1 }
 nav, #composer {
   padding: 10px max(14px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
   background: #141d2f;
@@ -94,8 +130,31 @@ nav, #composer {
 #stage :is(input, select, button) { background: #202c43; color: inherit; border-color: #34435f; border-radius: 8px }
 #stage :is(button, select) { padding: .55em .85em; white-space: nowrap; font-weight: 500 }
 #stage :is(button, select):hover { background: #30405e }
-#name { margin-right: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+/* 应用名可截断，统计值与右侧操作按钮不互相挤占。 */
+#connection { display: flex; align-items: center; gap: 16px; min-width: 0; flex: 1 1 0; white-space: nowrap }
+#name { overflow: hidden; text-overflow: ellipsis }
 #name::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin: 0 10px 2px 4px; background: #46d6ac }
+#stats {
+  display: flex; align-items: center; flex: none; gap: 16px;
+  border-left: 1px solid #34435f; padding-left: 16px;
+  color: #a4b4cf; font-size: 13px; font-variant-numeric: tabular-nums;
+}
+#stats > span { display: flex; align-items: center; gap: 4px }
+#stats b { font-weight: 500; color: #e1eaff }
+#stats svg { width: 15px; height: 15px; color: #62dabb }
+#fps { min-width: 2ch; text-align: right }
+#stage #fpsToggle {
+  display: flex; align-items: center; gap: 4px; min-height: 26px; border: 0; padding: 0;
+  color: inherit; font: inherit; background: transparent;
+}
+#stage #fpsToggle[aria-expanded="true"] { color: #86c7ff }
+#rateDetail {
+  grid-area: 1 / 1; place-self: start center; z-index: 1; pointer-events: none;
+  margin-top: max(8px, env(safe-area-inset-top)); padding: 7px 12px;
+  background: #0b1425e6; border: 1px solid #465678; color: #ecf4ff; border-radius: 10px;
+  font-size: 13px; font-variant-numeric: tabular-nums; text-align: center;
+}
+#speed { min-width: 5em }
 /* 开关只占工具栏空间。滑块位置与高亮同时表示右键状态，避免遮挡画面。 */
 #stage #rightMode { display: inline-flex; align-items: center; gap: 8px; flex: none; touch-action: manipulation }
 #rightMode .track { width: 28px; height: 16px; padding: 2px; border-radius: 10px; background: #596984 }
@@ -107,32 +166,48 @@ nav, #composer {
 #rightMode[aria-checked="true"] .track { background: #37c5a4 }
 #rightMode[aria-checked="true"] .track::after { transform: translateX(12px) }
 #stage #refresh { display: grid; place-items: center; padding: .6em }
+#pageFull svg { display: none }
+/* 状态栏隐藏后第二行自然归零，展开按钮叠在画面底边，不压缩视频和触控区域。 */
+#stage #showToolbar {
+  grid-area: 1 / 1; place-self: end center; z-index: 1; display: grid;
+  margin-bottom: env(safe-area-inset-bottom); padding: 3px 14px; border-radius: 10px 10px 0 0;
+  opacity: .7; touch-action: manipulation;
+}
+#stage #showToolbar:is(:hover, :focus-visible) { opacity: 1 }
 #stage #quit { color: #ffc6cd; background: #3b2432; border-color: #5a3447 }
 #stage #quit:hover { background: #5b3040 }
 #composer {
-  position: absolute; bottom: calc(68px + env(safe-area-inset-bottom));
-  width: min(94vw, 500px); left: 50%; transform: translateX(-50%);
+  /* 跟随画面底边，工具栏换行或安全区变化时仍能使用所有按钮。 */
+  grid-area: 1 / 1; place-self: end center; z-index: 2;
+  width: min(94vw, 500px); margin-bottom: 8px;
   padding: 10px; border: 1px solid #34435f; border-radius: 14px; box-shadow: 0 12px 32px #03081644;
 }
 #composer input { font-size: 16px }
-@media(max-width: 480px) {
-  #name { display: none }
-  #login { padding: 28px 22px 22px }
-  nav { gap: 5px; padding-inline: 6px }
-  #stage :is(button, select) { padding-inline: .5em }
-  #stage #refresh { padding-inline: .35em }
-  .security { font-size: 12px }
+@media(pointer: coarse) {
+  #stage #showToolbar { padding-block: 7px }
 }
-/* 平板与窄屏先给统计栏独立一行，手机保留开关和所有操作的触控区域。 */
-@media(max-width: 860px) {
+/* 平板先给统计栏独立一行，手机改用收起图标，避免把断开按钮单独挤到下一行。 */
+@media(max-width: 960px) {
   nav { flex-wrap: wrap; row-gap: 6px }
   #connection { flex: 0 0 100%; justify-content: center }
 }
-@media(max-width: 480px) {
+@media(max-width: 600px) {
+  #stage nav :is(button, select) { padding-inline: .5em }
+  #stage #pageFull { display: grid; place-items: center; padding-inline: .35em }
+  #pageFull svg { display: block }
+  #pageFull span, #rightMode .modeSuffix { display: none }
   #stage #rightMode { gap: 5px }
-  #rightMode .modeSuffix { display: none }
 }
-@media(max-width: 375px) {
+@media(max-width: 480px) {
+  #connection { gap: 8px; font-size: 12px }
+  #stats { gap: 8px; padding-left: 8px; font-size: 12px }
+  #login { padding: 28px 22px 22px }
+  nav { gap: 5px; padding-inline: 6px }
+  #stage #composer button { padding-inline: .5em }
+  #stage #refresh { padding-inline: .35em }
+  .security { font-size: 12px }
+}
+@media(max-width: 420px) {
   nav { font-size: 13px; gap: 3px; padding-inline: 4px }
   #stage nav :is(button, select) { padding-inline: .35em; min-height: 38px }
 }

@@ -64,6 +64,7 @@ add_library(media STATIC
   host/media/WindowMenu.cpp
   host/media/HostedGame.cpp
   host/media/HostedCapture.cpp
+  host/media/WindowPaintCapture.cpp
   host/media/Desktop.cpp
   host/media/DesktopCapture.cpp
   host/media/DesktopColor.cpp
@@ -91,6 +92,7 @@ add_library(rtc STATIC
   host/json/Json.cpp
   host/input/Stylus.cpp
   host/rtc/WindowInput.cpp
+  host/rtc/WindowRestore.cpp
   host/rtc/Input.cpp
   host/rtc/RtcMedia.cpp
   host/rtc/Session.cpp
@@ -124,7 +126,10 @@ if(MSVC)
         set(_src_path "${_src_dir}/${_src}")
       endif()
       get_filename_component(_name "${_src_path}" NAME)
-      if(_name IN_LIST _tv_hot_tus)
+      if(_name STREQUAL "WindowPaintCapture.cpp")
+        # 离屏路径逐像素转换整幅图像，禁用内联会让每个像素执行多次函数调用。
+        set_source_files_properties("${_src_path}" TARGET_DIRECTORY ${_tgt} PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/O2;/Ob2>")
+      elseif(_name IN_LIST _tv_hot_tus)
         set_source_files_properties("${_src_path}" TARGET_DIRECTORY ${_tgt} PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/Ob1>")
       else()
         set_source_files_properties("${_src_path}" TARGET_DIRECTORY ${_tgt} PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:/Ob0>")
@@ -196,18 +201,41 @@ tv_add_version_rc(TailRemote "TailRemote" "TailRemote" "TailRemote.exe")
 target_include_directories(TailRemote PRIVATE host panel installer ../shared)
 target_link_libraries(TailRemote PRIVATE host comctl32 d2d1 dwrite uiautomationcore)
 
+# Windows 会话监护是单独的最小权限二进制，不链接 RTC、HTTP、输入、桌面主机或登录接口。
+add_executable(TailRemote.Apps.Guard WIN32 apps/guard/GuardService.cpp apps/guard/GuardSetup.cpp apps/guard/GuardPipe.cpp)
+target_include_directories(TailRemote.Apps.Guard PRIVATE host)
+target_compile_definitions(TailRemote.Apps.Guard PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(TailRemote.Apps.Guard PRIVATE /utf-8 /W4)
+target_link_libraries(TailRemote.Apps.Guard PRIVATE advapi32 ole32 shell32 bcrypt)
+tv_add_version_rc(TailRemote.Apps.Guard "TailRemote Apps Session Guard" "TailRemote.Apps.Guard" "TailRemote.Apps.Guard.exe")
+set(guard_rc "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/AppsGuard.rc")
+file(GENERATE OUTPUT "${guard_rc}" CONTENT "303 RCDATA \"$<TARGET_FILE:TailRemote.Apps.Guard>\"
+" NEWLINE_STYLE CRLF)
+
 # 将专用页面及现有二进制发送器一同打包，应用共享端无需启动全桌面服务。
 set(app_resources "${CMAKE_CURRENT_BINARY_DIR}/AppViewer.rc")
 configure_file(apps/Viewer.rc.in "${app_resources}" @ONLY NEWLINE_STYLE CRLF)
-set(app_host_sources apps/AppServer.cpp apps/ShareWorker.cpp apps/Launcher.cpp apps/LauncherView.cpp
+# 显示布局由只读检查和受控桌面组件共用。窗口绘制不链接至单窗口共享程序。
+add_library(recovery_displays STATIC host/recovery/DisplayTopology.cpp)
+target_compile_definitions(recovery_displays PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(recovery_displays PRIVATE /utf-8 /W4 /WX)
+target_link_libraries(recovery_displays PUBLIC shcore user32)
+add_library(recovery_privacy STATIC host/recovery/CurtainLayer.cpp host/recovery/ProtectionRound.cpp)
+target_compile_definitions(recovery_privacy PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(recovery_privacy PRIVATE /utf-8 /W4 /WX)
+target_link_libraries(recovery_privacy PUBLIC recovery_displays dwmapi)
+
+set(app_host_sources apps/AppServer.cpp apps/recovery/DevicePairing.cpp apps/ShareWorker.cpp apps/Launcher.cpp apps/LauncherView.cpp
+  apps/recovery/RecoveryCheck.cpp apps/guard/GuardReader.cpp apps/guard/GuardClient.cpp
   apps/Launcher.rc "${app_resources}" Packaging/Icon.rc panel/app.manifest)
-add_executable(TailRemote.Apps apps/Main.cpp ${app_host_sources})
+add_executable(TailRemote.Apps apps/Main.cpp ${app_host_sources} "${guard_rc}")
+add_dependencies(TailRemote.Apps TailRemote.Apps.Guard)
 # 在链接阶段移除桌面输入和安全序列能力，而不只是依靠运行时分支拦截。
 add_library(app_controls OBJECT host/rtc/Session.cpp host/rtc/Input.cpp host/input/Stylus.cpp)
 target_compile_definitions(app_controls PRIVATE TAILREMOTE_WINDOW_ONLY=1)
 target_include_directories(app_controls PRIVATE ../shared)
 target_link_libraries(app_controls PRIVATE rtc)
-set(app_host_libs app_controls host comctl32 d2d1 dwrite dwmapi)
+set(app_host_libs recovery_displays app_controls host comctl32 d2d1 dwrite dwmapi)
 target_link_libraries(TailRemote.Apps PRIVATE ${app_host_libs})
 tv_add_version_rc(TailRemote.Apps "TailRemote Apps" "TailRemote.Apps" "TailRemote.Apps.exe")
 
@@ -246,10 +274,46 @@ if(TAILREMOTE_BUILD_TESTS)
   target_compile_options(app-share-fixture PRIVATE /utf-8)
   target_compile_definitions(app-share-fixture PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
   target_link_libraries(app-share-fixture PRIVATE user32 gdi32)
-  add_executable(test_app_input tests/test_app_input.cpp)
+  add_executable(test_app_input tests/test_app_input.cpp apps/AppServer.cpp apps/recovery/DevicePairing.cpp)
   target_link_libraries(test_app_input PRIVATE app_controls host)
   add_dependencies(test_app_input app-share-fixture)
   add_test(NAME test_app_input COMMAND test_app_input $<TARGET_FILE:app-share-fixture>)
+  add_test(NAME test_app_retry COMMAND test_app_input $<TARGET_FILE:app-share-fixture> --retry)
+  set_tests_properties(test_app_retry PROPERTIES TIMEOUT 15)
+  add_test(NAME test_app_takeover COMMAND test_app_input $<TARGET_FILE:app-share-fixture> --takeover)
+  add_test(NAME test_app_restore COMMAND test_app_input $<TARGET_FILE:app-share-fixture> --restore)
+  add_executable(test_apps_guard tests/test_apps_guard.cpp apps/guard/GuardPipe.cpp apps/guard/GuardReader.cpp)
+  target_compile_options(test_apps_guard PRIVATE /utf-8 /W4 /WX)
+  target_compile_definitions(test_apps_guard PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+  target_link_libraries(test_apps_guard PRIVATE advapi32)
+  add_test(NAME test_app_guard COMMAND test_apps_guard)
+  add_executable(test_device_pairing tests/test_device_pairing.cpp apps/recovery/DevicePairing.cpp)
+  target_compile_definitions(test_device_pairing PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
+  target_compile_options(test_device_pairing PRIVATE /utf-8 /W4 /WX)
+  target_link_libraries(test_device_pairing PRIVATE bcrypt)
+  find_program(TAILREMOTE_TEST_NODE node)
+  if(TAILREMOTE_TEST_NODE)
+    add_test(NAME test_app_device_pairing COMMAND "${TAILREMOTE_TEST_NODE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../tests/windows/app_device_pairing.mjs" $<TARGET_FILE:test_device_pairing>)
+    set_tests_properties(test_app_device_pairing PROPERTIES TIMEOUT 15)
+  endif()
+  add_executable(test_recovery_trace tests/test_recovery_trace.cpp)
+  target_compile_options(test_recovery_trace PRIVATE /utf-8 /W4 /WX)
+  add_test(NAME test_app_recovery_trace COMMAND test_recovery_trace)
+  add_executable(test_display_topology tests/test_display_topology.cpp)
+  target_compile_options(test_display_topology PRIVATE /utf-8 /W4 /WX)
+  target_compile_definitions(test_display_topology PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+  target_link_libraries(test_display_topology PRIVATE recovery_displays)
+  add_test(NAME test_app_display_topology COMMAND test_display_topology)
+  add_executable(test_curtain_layer tests/test_curtain_layer.cpp)
+  target_compile_definitions(test_curtain_layer PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+  target_compile_options(test_curtain_layer PRIVATE /utf-8 /W4 /WX)
+  target_link_libraries(test_curtain_layer PRIVATE recovery_privacy ole32)
+  add_test(NAME test_app_curtain_layer COMMAND test_curtain_layer)
+  add_executable(test_protection_round tests/test_protection_round.cpp)
+  target_compile_options(test_protection_round PRIVATE /utf-8 /W4 /WX)
+  target_link_libraries(test_protection_round PRIVATE recovery_privacy)
+  add_test(NAME test_app_protection_round COMMAND test_protection_round)
   add_test(NAME test_app_workbench COMMAND test_app_input $<TARGET_FILE:app-share-fixture> --workbench)
   add_test(NAME test_app_follow COMMAND test_app_input $<TARGET_FILE:app-share-fixture> --follow)
 

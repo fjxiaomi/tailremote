@@ -68,6 +68,7 @@ def check_menus(js, click, toggle_right, event):
 
 def check(build, mobile, menus=False):
     """从没有客户端开始，检查画面和点击同时切换，过程中不刷新网页或重新登录。"""
+    chrome_path = find_chrome()
     with contextlib.ExitStack() as stack:
         fixture = subprocess.Popen([build / 'app-share-fixture.exe', '--menus' if menus else '--follow'], stdout=subprocess.PIPE)
         stack.callback(stop, fixture)
@@ -88,7 +89,7 @@ def check(build, mobile, menus=False):
         url = output('https://')
         assert url == f'https://127.0.0.1:{port}/app/desk'
         temp = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
-        chrome, endpoint = launch_chrome(find_chrome(), temp, extra_flags=['--ignore-certificate-errors-spki-list='+pin])
+        chrome, endpoint = launch_chrome(chrome_path, temp, extra_flags=['--ignore-certificate-errors-spki-list='+pin])
         stack.callback(stop, chrome)
         cdp = CDPClient(endpoint)
         stack.callback(cdp.close)
